@@ -25,7 +25,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     defaults:
       run:
-        working-directory: vst
+        working-directory: wasm/vst
     steps:
       - uses: actions/checkout@v4
 
@@ -53,6 +53,12 @@ jobs:
             cargo xtask bundle raydrone --release
           fi
 
+      - name: Test plug-in engine
+        run: cargo test --locked --release --lib -p raydrone
+
+      - name: Check plug-in binaries
+        run: python check_bundle.py
+
       - name: Package
         shell: bash
         run: |
@@ -67,6 +73,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
+          if-no-files-found: error
           name: raydrone-${{ matrix.name }}
           path: raydrone-${{ matrix.name }}.zip
 

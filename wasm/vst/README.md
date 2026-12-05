@@ -1,6 +1,6 @@
 # RayDrone VST
 
-A **VST3 / CLAP** build of [RayDrone](../README.md). A continuous cloud of
+A **VST3 / CLAP** build of [RayDrone](../../README.md). A continuous cloud of
 stochastic grains ("rays") is cast around a focal point inside a "scene"; the
 drone is not stored in the scene — it **emerges** from the convergence of N rays.
 
@@ -87,7 +87,7 @@ build; recursive bounces and autoevolution are included here.
 Requires a recent stable Rust toolchain.
 
 ```sh
-cd vst
+cd wasm/vst
 cargo xtask bundle raydrone --release
 ```
 
@@ -107,7 +107,7 @@ A plain `cargo build --release` also produces the raw shared library under
 ### macOS (tested target)
 
 ```sh
-cd vst
+cd wasm/vst
 cargo xtask bundle raydrone --release
 ```
 
@@ -165,7 +165,7 @@ the **computer keyboard usually can't reach a plugin** (especially on macOS).
 The fix is the **standalone app**: a normal OS window where the keyboard works.
 
 ```sh
-cd vst
+cd wasm/vst
 cargo run --release --features standalone --bin raydrone-standalone
 ```
 
@@ -189,7 +189,7 @@ MIDI also work.
 A VST3 is a **compiled binary per operating system** — there is no single file
 that works everywhere. Each friend needs the build for *their* OS. You don't have
 to compile on every machine: the repo ships a GitHub Actions workflow
-([`.github/workflows/build-vst.yml`](../.github/workflows/build-vst.yml)) that
+([`.github/workflows/build-vst.yml`](../../.github/workflows/build-vst.yml)) that
 builds all three automatically.
 
 **To publish a shareable release (recommended):**
