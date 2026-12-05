@@ -164,7 +164,7 @@ impl Default for RayDroneParams {
 
             density: FloatParam::new(
                 "Density",
-                200.0,
+                engine::DEFAULT_DENSITY,
                 FloatRange::Skewed {
                     min: 10.0,
                     max: 500.0,
