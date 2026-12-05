@@ -88,7 +88,7 @@ for *grains*, and radiance for *amplitude*:
 output[n] ≈ (1/N) Σᵢ s(τᵢ + n) · w[n]      (τᵢ drawn from the dispersion around the focus)
 ```
 
-Same shape. Same Monte Carlo estimator. Same `1/√N` convergence. The **drone is the audio
+This analogy motivates the fixed-grain model below. The **drone is the audio
 pixel**: it does not exist in the sample — it emerges when you render it. That parallel
 between the pixel formula and the sample formula *is* the whole project.
 
@@ -136,33 +136,26 @@ render. The key insight: *the image does not exist until you render it.*
 
 ---
 
-## Mathematical foundation (the theory, for real)
+## Mathematical foundation
 
-The optical metaphor only earns the name "ray tracing" if it has the one property that
-defines Monte Carlo rendering: **a fixed ground truth that the samples converge toward,
-with quantifiable variance.** Here it does.
+The Convergence Lab freezes the focus, source and Hann window. For integer aperture
+`A ≥ 1` samples it uses `p(k) = (A − |k|)/A²` on `|k| ≤ A`, zero elsewhere.
+The reference is `T[n] = w[n] Σₖ p(k) s(focus + k + n)`, with zero padding.
+Random, Stratified and Quasi-MC invert this discrete distribution.
 
-- **The target is a defined integral.** For a source `s`, focus `τ₀` and a sampling density
-  `p(τ)` (triangular, peaking at the focus), the rendered grain is the *deterministic*
-  signal `target[n] = w[n] · ∫ p(τ)·s(τ+n) dτ` — a windowed blur of the source. It is the
-  audio analogue of the pixel `L(x) = ∫ f(x,ω) dω` in Kajiya's rendering equation.
-- **Each ray is an unbiased estimator.** With `N` offsets `τᵢ ~ p`,
-  `render_N[n] = w[n]·(1/N) Σ s(τᵢ+n)` satisfies `E[render_N] = target`, and the error
-  falls as `RMS(render_N − target) ∝ 1/√N`. *More rays → less noise → cleaner render* is now
-  literally true and falsifiable.
-- **Variance reduction (straight from the renderer):** *stratified* (≈ −0.75), *quasi-Monte
-  Carlo* golden-ratio (≈ −0.73) and *importance* (≈ −0.75) all beat the textbook `1/√N`.
-- **Russian roulette** bounces: a path survives with probability = reflection coefficient at
-  constant gain, so the tail is the unbiased solution of a Neumann series — the *recursive*
-  form of the transport equation, not an ad-hoc delay.
+- For N independent, identically distributed rays with mean μ and finite variance v,
+  the mean squared error of their average at each sample is `v/N + (μ − T)²`.
+  For unbiased Random, the root of the expected squared error scales as `1/√N`.
+- Both labs plot RMS across samples and trials. Slopes vary with signal and method.
+  Importance stratifies an energy-weighted proposal q and compensates with p/q.
+  Reverse (WASM) omits that weight and may approach a different target.
+- In live audio, pitch, overlap, feedback and saturation change the output.
+  The fixed-grain error law does not apply. With survival probability r and a cap
+  of B bounces, the ideal expected number of visits is `1 + r + … + r^B`,
+  assuming no voice losses.
 
-### Convergence Lab (classic version)
-
-The `rta.html` build ships a **Convergence Lab** panel that runs the experiment live:
-computes the exact deterministic target, renders Monte Carlo estimates across `N = 1…1024`
-for all four sampling strategies, plots **RMS error vs N** on a log–log axis with the ideal
-`1/√N` line, and offers an audible A/B (target vs N=4 vs N=256 at the same level). The
-theory holds by measurement, not by adjective.
+The lab offers audible A/B comparisons. WASM also exports CSV. See the
+[Lean model and regression tests](formal/README.md).
 
 ---
 
@@ -189,10 +182,10 @@ theory holds by measurement, not by adjective.
 
 | Parameter | Optical analogy | Acoustic effect |
 |---|---|---|
-| **Sampling Strategy** | Monte Carlo estimator | `Random` / `Stratified` / `Quasi-MC` / `Importance` (the last three converge faster than 1/√N) |
+| **Sampling Strategy** | Monte Carlo estimator | `Random` / `Stratified` / `Quasi-MC` / `Importance` |
 | **Chromatic Aberration** | Lens dispersion by wavelength | Lows get a wider aperture, highs a narrow one → big low clouds, crisp highs |
 | **BRDF Roughness** | Surface micro-geometry | 100 % = diffuse Monte Carlo drone; 0 % = specular / harmonic placement |
-| **Bounce Count** | Recursive transport depth | Depth cap for Russian-roulette secondary rays (the Neumann tail) |
+| **Bounce Count** | Recursive transport depth | Depth cap for Russian-roulette secondary rays |
 | **Reflection Coefficient** | Path survival probability | Probability a bounce survives → tail energy & length |
 | **Autoevolution (α/β/γ)** | Recursive feedback | Low/Mid/High FFT energy is fed back to modulate the next cycle |
 
@@ -308,7 +301,7 @@ els raigs de llum per *grans* i la radiància per *amplitud*:
 output[n] ≈ (1/N) Σᵢ s(τᵢ + n) · w[n]      (τᵢ pres de la dispersió al voltant del focus)
 ```
 
-Mateixa forma. Mateix estimador Monte Carlo. Mateixa convergència `1/√N`. El **drone és el
+Aquesta analogia inspira el model de gra fix. El **drone és el
 píxel d'àudio**: no existeix a la mostra — emergeix quan el renderitzes. Aquest paral·lelisme
 entre la fórmula del píxel i la de la mostra *és* tot el projecte.
 
@@ -343,16 +336,24 @@ menys soroll → render més net. *La imatge no existeix fins que la renderitzes
 
 ## Fonament matemàtic
 
-- **L'objectiu és una integral definida:** `target[n] = w[n] · ∫ p(τ)·s(τ+n) dτ` (un "blur"
-  determinista del sample), l'anàleg del píxel `L(x) = ∫ f(x,ω) dω` de Kajiya.
-- **Cada raig és un estimador insesgat:** `E[render_N] = target` i l'error cau com `1/√N`.
-  *Més raigs → menys soroll → render més net* és ara literalment cert.
-- **Reducció de variància:** *stratified*, *quasi-Monte Carlo* (golden ratio) i *importance*
-  baten l'`1/√N` de manual.
-- **Russian roulette** als rebots: la cua és la solució insesgada d'una sèrie de Neumann.
+El Convergence Lab fixa el focus, la font i la finestra Hann. Per a una obertura
+entera `A ≥ 1` mostres, `p(k) = (A − |k|)/A²` si `|k| ≤ A` i zero fora.
+L’objectiu és `T[n] = w[n] Σₖ p(k) s(focus + k + n)`, amb zeros fora del senyal.
+Random, Stratified i Quasi-MC inverteixen aquesta distribució discreta.
 
-El **Convergence Lab** (ara també a la versió WASM, amb **export CSV**) ho demostra en viu:
-dibuixa l'error RMS vs N en log-log amb la línia ideal `1/√N` i ofereix una A/B audible.
+- Per a N raigs independents i idènticament distribuïts amb mitjana μ i variància
+  finita v, l’error quadràtic esperat de la mitjana és `v/N + (μ − T)²` per mostra.
+  Si Random no té biaix, l’arrel d’aquest error escala com `1/√N`.
+- El laboratori calcula l’RMS sobre mostres i tirades. Els pendents depenen del
+  senyal i del mètode. Importance estratifica una proposta q ponderada per energia
+  i compensa amb p/q. Reverse (WASM) omet el pes i pot tendir a un altre objectiu.
+- En directe, l’afinació, el solapament, la realimentació i la saturació modifiquen
+  la sortida. La llei d’error del gra fix no s’hi aplica. Amb probabilitat de
+  supervivència r i fins a B rebots, el nombre esperat ideal de visites és
+  `1 + r + … + r^B` si no es perden veus.
+
+El laboratori ofereix escolta A/B i la versió WASM exporta CSV.
+[Model Lean i proves de regressió](formal/README.md).
 
 ---
 
@@ -375,7 +376,7 @@ dibuixa l'error RMS vs N en log-log amb la línia ideal `1/√N` i ofereix una A
 | **Estratègia de Mostreig** | `Random` / `Stratified` / `Quasi-MC` / `Importance` |
 | **Aberració Cromàtica** | Els greus obren més, els aguts menys → núvols greus i aguts cristal·lins |
 | **Rugositat BRDF** | 100 % = drone difús; 0 % = especular / harmònic |
-| **Rebots + Reflexió** | Cua per Russian roulette (sèrie de Neumann) |
+| **Rebots + Reflexió** | Cua per Russian roulette amb límit de profunditat |
 | **Autoevolució (α/β/γ)** | L'energia FFT low/mid/high realimenta el cicle següent |
 
 ---
@@ -484,7 +485,7 @@ un instante focal, los rayos de luz por *granos* y la radiancia por *amplitud*:
 output[n] ≈ (1/N) Σᵢ s(τᵢ + n) · w[n]      (τᵢ tomado de la dispersión alrededor del foco)
 ```
 
-Misma forma. Mismo estimador Monte Carlo. Misma convergencia `1/√N`. El **drone es el píxel
+Esta analogía inspira el modelo de grano fijo. El **drone es el píxel
 de audio**: no existe en el sample — emerge cuando lo renderizas. Ese paralelismo entre la
 fórmula del píxel y la de la muestra *es* todo el proyecto.
 
@@ -520,18 +521,24 @@ menos ruido → render más limpio. *La imagen no existe hasta que la renderizas
 
 ## Fundamento matemático
 
-- **El objetivo es una integral definida:** `target[n] = w[n] · ∫ p(τ)·s(τ+n) dτ` (un "blur"
-  determinista del sample), el análogo del píxel `L(x) = ∫ f(x,ω) dω` de Kajiya.
-- **Cada rayo es un estimador insesgado:** `E[render_N] = target` y el error cae como `1/√N`.
-  *Más rayos → menos ruido → render más limpio* es ahora literalmente cierto y falsable.
-- **Reducción de varianza:** *stratified*, *quasi-Monte Carlo* (golden ratio) e *importance*
-  baten el `1/√N` de manual.
-- **Russian roulette** en los rebotes: la cola es la solución insesgada de una serie de
-  Neumann (la forma recursiva de la ecuación de transporte).
+El Convergence Lab fija el foco, la fuente y la ventana Hann. Para una apertura
+entera de `A ≥ 1` muestras, `p(k) = (A − |k|)/A²` si `|k| ≤ A` y cero fuera.
+El objetivo es `T[n] = w[n] Σₖ p(k) s(foco + k + n)`, con ceros fuera de la señal.
+Random, Stratified y Quasi-MC invierten esta distribución discreta.
 
-El **Convergence Lab** (ahora también en la versión WASM, con **export CSV**) lo demuestra
-en vivo: dibuja el error RMS vs N en log-log con la línea ideal `1/√N` y ofrece una A/B
-audible (objetivo vs N=4 vs N=256 al mismo nivel).
+- Para N rayos independientes e idénticamente distribuidos de media μ y varianza
+  finita v, el error cuadrático esperado del promedio es `v/N + (μ − T)²` por muestra.
+  Si Random carece de sesgo, la raíz de ese error escala como `1/√N`.
+- El laboratorio calcula el RMS sobre muestras y tiradas. Las pendientes dependen de
+  la señal y del método. Importance estratifica una propuesta q ponderada por energía
+  y compensa con p/q. Reverse (WASM) omite el peso y puede tender a otro objetivo.
+- En vivo, la afinación, el solapamiento, la realimentación y la saturación modifican
+  la salida. La ley de error del grano fijo no se aplica. Con probabilidad de
+  supervivencia r y hasta B rebotes, el número esperado ideal de visitas es
+  `1 + r + … + r^B` si no se pierden voces.
+
+El laboratorio ofrece escucha A/B y la versión WASM exporta CSV.
+[Modelo Lean y pruebas de regresión](formal/README.md).
 
 ---
 
@@ -554,7 +561,7 @@ audible (objetivo vs N=4 vs N=256 al mismo nivel).
 | **Estrategia de Muestreo** | `Random` / `Stratified` / `Quasi-MC` / `Importance` |
 | **Aberración Cromática** | Los graves abren más, los agudos menos → nubes graves y agudos cristalinos |
 | **Rugosidad BRDF** | 100 % = drone difuso; 0 % = especular / armónico |
-| **Rebotes + Reflexión** | Cola por Russian roulette (serie de Neumann) |
+| **Rebotes + Reflexión** | Cola por Russian roulette con límite de profundidad |
 | **Autoevolución (α/β/γ)** | La energía FFT low/mid/high realimenta el siguiente ciclo |
 
 ---

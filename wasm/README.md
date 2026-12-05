@@ -150,13 +150,13 @@ Motor con paridad casi completa con la versión JS:
 - ✅ **División tonal**: visor junto a los selectores de escala/acorde — la retícula
   de grados en cents (activos resaltados) y cada rayo viajando sobre la línea del
   grado que le tocó (el motor registra el ratio por rayo).
-- ✅ **Convergence Lab en wasm**: las curvas las calcula el MISMO motor Rust
-  (`lab_target` / `lab_estimate` / `lab_rms` en `raydrone.rs`) corriendo en una
-  instancia aparte dentro de un Web Worker (`lab-worker.js`) — la UI no se congela
-  y se mide el código que suena, no una simulación JS. Semilla fija → CSV
-  reproducible bit a bit. N = 1…8192, 12 tiradas, 5 estrategias; acumuladores f64.
-  Pendientes medidas: random −0.50 (teoría −0.5), stratified/QMC ≈ −0.58.
-  El estimador JS se conserva solo para el A/B audible.
+- ✅ **Convergence Lab en WASM**. Un Worker ejecuta el experimento de grano fijo
+  en una instancia aparte del motor. Usa una semilla fija, N de 1 a 8192, 12 tiradas
+  y 5 estrategias. El CSV indica la versión del muestreo y la métrica.
+  El RMS agrupa los errores cuadrados de todas las tiradas y muestras antes de
+  sacar la raíz. El exponente −0,5 es la referencia para Random independiente
+  sin sesgo. Las pendientes medidas dependen de la señal.
+  La escucha A/B usa el mismo objetivo discreto. [Pruebas](../formal/README.md).
 - ✅ **RayRunner (`game.html`)**: arcade cuya banda sonora la renderiza
   RayDrone en vivo — la demo de "audio adaptativo para videojuegos". El flujo
   es Nivel 1 (espacio, estilo R-Type) → Nivel 2 (circuito neón, de noche) →
@@ -178,7 +178,7 @@ Motor con paridad casi completa con la versión JS:
   vuelta = una pasada entera por el sample (el túnel suena a niebla estática,
   el tramo de tierra a faro 2077). Y **cómo juegas transforma la música**: el combo
   controla N (60→400 rayos/s) y la apertura — jugar bien = la textura converge
-  densa y nítida (error ∝ 1/√N); un impacto desploma el combo (polvo
+  densa y nítida; un impacto desploma el combo (polvo
   granular), hunde el tono un instante y dispara una cola de rebotes; cada
   cristal enciende un destello de shimmer. **Power-ups** en ambos niveles:
   🛡 escudo (absorbe un golpe — y la música ni se entera), 🚀 misil (X),

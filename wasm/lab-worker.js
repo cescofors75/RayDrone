@@ -1,5 +1,5 @@
 // Worker del Convergence Lab: instancia su PROPIA copia del motor (raydrone.wasm)
-// y mide la convergencia llamando al mismo código Rust que suena en vivo.
+// y mide la convergencia del estimador offline de un grano fijo.
 // Semillas deterministas por (método, N, tirada) → curvas reproducibles bit a bit.
 // Corre fuera del hilo principal: la UI no se congela.
 
@@ -38,9 +38,9 @@ onmessage = (e) => {
                     // semilla determinista por (método, N, tirada)
                     const sd = ((d.seed ^ Math.imul(N, 2654435761) ^ (m.id << 26)) + Math.imul(t + 1, 1013904223)) >>> 0;
                     ex.lab_estimate(d.f0, A, N, m.id, sd);
-                    acc += ex.lab_rms();
+                    acc += ex.lab_rms() ** 2;
                 }
-                ys.push(acc / d.trials);
+                ys.push(Math.sqrt(acc / d.trials));
                 postMessage({ type: 'progress', done: ++done, total });
             }
             curves[m.k] = ys;

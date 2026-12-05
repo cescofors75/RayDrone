@@ -747,7 +747,7 @@
             <!-- ── ANALYSIS / CONVERGENCE LAB ── -->
             <section class="panel lab adv" data-workspace-panel="analysis" data-access="professional">
                 <div class="panel-title"><span>⚗ Convergence Lab<span class="info-badge" tabindex="0">i<span class="info-tip">Banco de pruebas offline (mismo motor Rust→wasm, en un Worker aparte): compara cómo cae el error de un grano estimado según el método de muestreo (aleatorio, estratificado, QMC, importance, reverse) al crecer N. No toca el render en vivo.</span></span></span><span>error RMS vs N · 1/√N · wasm</span></div>
-                <div class="sub" style="margin:0 0 10px; text-align:left;">Prueba empírica con el motor real (Rust→wasm en un Worker, semilla fija → reproducible): el render converge al objetivo con error ~ 1/√N.</div>
+                <div class="sub" style="margin:0 0 10px; text-align:left;">Grano fijo y semilla fija. Referencia para Random sin sesgo con rayos independientes · 1/√N.</div>
                 <canvas id="lab-canvas" width="700" height="240"></canvas>
                 <button class="btn btn-play" id="lab-run">▶ Correr test de convergencia</button>
                 <div id="lab-readout" class="status" style="text-align:left; line-height:1.5;">Carga un audio y corre el test.</div>
@@ -2334,7 +2334,21 @@
         return labHann;
     }
     const labS = (i) => (sampleData && i >= 0 && i < sampleData.length) ? sampleData[i] : 0;
-    const labTri = (u) => u < 0.5 ? -1 + Math.sqrt(2 * u) : 1 - Math.sqrt(2 * (1 - u));
+    // Invert the discrete Lab CDF. A is a positive integer.
+    function labOffset(u, A) {
+        const total = A*A;
+        const rank = Math.min(Math.floor(u*total), total-1);
+        let lo = 1-A, hi = A-1;
+        while (lo < hi) {
+            const k = lo + Math.floor((hi-lo)/2);
+            const j = k < 0 ? A+k : A-k-1;
+            const count = j*(j+1)/2;
+            const through = k < 0 ? count : total-count;
+            if (rank < through) hi = k;
+            else lo = k+1;
+        }
+        return lo;
+    }
     function labU(method, i, N, rot) {
         if (method === 'stratified') return (i + Math.random()) / N;
         if (method === 'qmc') return labFract(rot + i * LAB_GOLDEN);
@@ -2395,7 +2409,7 @@
             return out;
         }
         for (let i = 0; i < N; i++) {
-            const u = labU(method, i, N, rot), k = Math.round(labTri(u) * A), b = f0 + k;
+            const u = labU(method, i, N, rot), k = labOffset(u, A), b = f0 + k;
             for (let n = 0; n < D; n++) out[n] += labS(b + n);
         }
         const inv = 1 / N;
@@ -2453,7 +2467,7 @@
         if (!labCurves) return;
         const Ns = labCurves.Ns;
         let csv = `# RayDrone Convergence Lab\n`;
-        csv += `# aperture_ms=${(labA / sampleRate * 1000).toFixed(1)}, grain=${LAB_GRAIN}, trials=${LAB_TRIALS}, focus_s=${(labF0 / sampleRate).toFixed(3)}, sr=${sampleRate}, impl=wasm-engine, seed=0x${LAB_SEED.toString(16)}\n`;
+        csv += `# aperture_ms=${(labA / sampleRate * 1000).toFixed(1)}, grain=${LAB_GRAIN}, trials=${LAB_TRIALS}, focus_s=${(labF0 / sampleRate).toFixed(3)}, sr=${sampleRate}, impl=wasm-engine, sampler=discrete-v2, metric=pooled-rmse, seed=0x${LAB_SEED.toString(16)}\n`;
         csv += `# slopes: ${LAB_SERIES.map((s) => `${s.k}=${labFitSlope(Ns, labCurves[s.k]).toFixed(4)}`).join(', ')}\n`;
         csv += 'N,' + LAB_SERIES.map((s) => s.k).join(',') + '\n';
         for (let i = 0; i < Ns.length; i++) {
@@ -2471,7 +2485,7 @@
             const sl = labFitSlope(Ns, labCurves[s.k]);
             html += `<span style="color:${s.c}">${s.label.padEnd(12)} ${sl.toFixed(3).padStart(7)}   ${f(labCurves[s.k][last])}</span>\n`;
         }
-        html += `<span style="color:#8a99ad">(ideal random ≈ −0.50; stratified/QMC/importance bajan más; Reverse ≈ random en material uniforme — su sesgo solo aflora como meseta si la energía dentro de la apertura es muy desigual)</span></pre>`;
+        html += `<span style="color:#8a99ad">(Random ideal ≈ −0.50. Las demás pendientes dependen de la señal. Reverse puede tener sesgo.)</span></pre>`;
         labReadout.innerHTML = html;
     }
 
