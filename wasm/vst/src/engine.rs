@@ -44,6 +44,13 @@ fn sample_at_wrapped(sample: &[f32], pos: f32) -> f32 {
     ((a * frac + b) * frac + c) * frac + s1
 }
 
+// B uses the web engine's Top 36 scoring and default inertia (0.25).
+// 400 rays/s × 150 ms gives 60 candidates at steady state without bounces.
+pub const DEFAULT_DENSITY: f32 = 400.0;
+const TOP: usize = 36;
+const HOP: usize = 512;
+const GRID: usize = 256;
+const CACHE: usize = 1024;
 const WIN: usize = 2048;
 const MAX_VOICES: usize = 512;
 
@@ -67,6 +74,9 @@ const WIDTH: f32 = 0.7;
 
 #[derive(Clone, Copy)]
 struct Voice {
+    id: u32,
+    selected: bool,
+    mix: f32,
     pos: f32,
     age: f32,
     inv_dur: f32,
@@ -80,6 +90,9 @@ struct Voice {
 impl Default for Voice {
     fn default() -> Self {
         Voice {
+            id: 0,
+            selected: false,
+            mix: 0.0,
             pos: 0.0,
             age: 0.0,
             inv_dur: 0.0,
@@ -140,6 +153,10 @@ pub struct Engine {
     // Held-note pitch ratios (MIDI / on-screen piano). Empty = unison drone;
     // otherwise each grain picks one → play the drone as chords.
     key_ratios: Vec<f32>,
+    next_id: u32,
+    until_selection: f32,
+    power: Vec<(usize, f32)>,
+    ranking: Vec<(usize, f32)>,
     voices: Vec<Voice>,
     active: Vec<usize>,
     free: Vec<usize>,
@@ -170,7 +187,7 @@ impl Engine {
             window,
             focus01: 0.3,
             aperture_ms: 100.0,
-            grain_rate: 200.0,
+            grain_rate: DEFAULT_DENSITY,
             master: 0.5,
             feedback: 0.3,
             octave: 0.0,
@@ -193,6 +210,10 @@ impl Engine {
             live: false,
             cap_w: 0,
             key_ratios: Vec::with_capacity(128),
+            next_id: 0,
+            until_selection: 0.0,
+            power: vec![(usize::MAX, 0.0); CACHE],
+            ranking: Vec::with_capacity(MAX_VOICES),
             voices: vec![Voice::default(); MAX_VOICES],
             active: vec![0usize; MAX_VOICES],
             free: (0..MAX_VOICES).map(|i| MAX_VOICES - 1 - i).collect(),
@@ -249,6 +270,7 @@ impl Engine {
     #[inline]
     pub fn push_input(&mut self, x: f32) {
         if self.live && !self.sample.is_empty() {
+            self.power[(self.cap_w / HOP) % CACHE].0 = usize::MAX;
             self.sample[self.cap_w] = x;
             self.cap_w += 1;
             if self.cap_w >= self.sample.len() {
@@ -262,6 +284,9 @@ impl Engine {
     }
 
     fn reset_runtime(&mut self, clear_effects: bool) {
+        self.power.fill((usize::MAX, 0.0));
+        self.next_id = 0;
+        self.until_selection = 0.0;
         self.nactive = 0;
         self.nfree = MAX_VOICES;
         for i in 0..MAX_VOICES {
@@ -425,7 +450,11 @@ impl Engine {
         let panl = sqrtf((1.0 - pan) * 0.5); // equal-power (shared sqrt → matches WASM)
         let panr = sqrtf((1.0 + pan) * 0.5);
         let slot = self.alloc_voice();
+        self.next_id = self.next_id.wrapping_add(1);
         self.voices[slot] = Voice {
+            id: self.next_id,
+            selected: false,
+            mix: 0.0,
             pos,
             age: 0.0,
             inv_dur: 1.0 / dur_samp,
@@ -472,6 +501,65 @@ impl Engine {
         self.place(pos, self.bounces);
     }
 
+    // Lazy, bounded cache avoids scanning or allocating a whole scene on
+    // the audio thread. Capture writes and scene swaps invalidate stale bins.
+    fn bin_power(&mut self, bin: usize) -> f32 {
+        let cached = &mut self.power[bin % CACHE];
+        if cached.0 != bin {
+            let start = bin * HOP;
+            let chunk = &self.sample[start..(start + HOP).min(self.sample.len())];
+            let sum: f32 = chunk.iter().map(|x| x * x).sum();
+            *cached = (bin, sum / chunk.len() as f32);
+        }
+        cached.1
+    }
+
+    fn local_rms(&mut self, pos: f32) -> f32 {
+        let last = (self.sample.len() - 1) / HOP;
+        let x = (pos / HOP as f32 - 0.5).clamp(0.0, last as f32);
+        let i = x as usize;
+        let t = x - i as f32;
+        sqrtf((1.0 - t) * self.bin_power(i) + t * self.bin_power((i + 1).min(last)))
+    }
+
+    fn select_b(&mut self) {
+        if self.nactive <= TOP {
+            for &i in &self.active[..self.nactive] {
+                self.voices[i].selected = true;
+            }
+            return;
+        }
+        let span = (self.sample.len() - 1) as f32;
+        // Pad both ends with zero-count neighbors.
+        let bin = |pos: f32| 1 + ((pos / span * GRID as f32) as usize).min(GRID - 1);
+        let mut counts = [0u16; GRID + 2];
+        for &i in &self.active[..self.nactive] {
+            counts[bin(self.voices[i].pos)] += 1;
+        }
+        self.ranking.clear();
+        for k in 0..self.nactive {
+            let i = self.active[k];
+            let v = self.voices[i];
+            let b = bin(v.pos);
+            let local = counts[b] as f32 + 0.5 * (counts[b - 1] + counts[b + 1]) as f32;
+            let envelope = win_at(&self.window, (v.age * v.inv_dur).min(1.0));
+            let mut key = v.id.wrapping_mul(0x85eb_ca6b);
+            key = (key ^ (key >> 16)).wrapping_mul(0xc2b2_ae35);
+            let priority = (key >> 8) as f32 / 16_777_216.0;
+            let score = self.local_rms(v.pos) * 0.40 + envelope * 0.12 + priority * 0.60
+                + (1.0 / (1.0 + local)) * 0.05
+                + if v.selected { 0.0625 } else { 0.0 };
+            self.ranking.push((i, score));
+            self.voices[i].selected = false;
+        }
+        self.ranking.select_nth_unstable_by(TOP, |a, b| {
+            b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+        });
+        for &(i, _) in &self.ranking[..TOP] {
+            self.voices[i].selected = true;
+        }
+    }
+
     // One stereo output frame.
     #[inline]
     pub fn tick(&mut self) -> (f32, f32) {
@@ -485,6 +573,12 @@ impl Engine {
             self.spawn_acc -= 1.0;
         }
 
+        if self.until_selection <= 0.0 {
+            self.select_b();
+            self.until_selection += (self.host_sr / 100.0).max(1.0);
+        }
+        self.until_selection -= 1.0;
+        let fade = 1.0 / (self.host_sr * 0.012).max(1.0);
         let mut accl = 0.0f32;
         let mut accr = 0.0f32;
         let mut k = 0usize;
@@ -515,14 +609,23 @@ impl Engine {
                 }
                 continue; // active[k] is now another voice: don't advance k
             }
-            let raw = if self.live {
-                sample_at_wrapped(&self.sample, self.voices[i].pos)
+            let v = &mut self.voices[i];
+            v.mix = if v.selected {
+                (v.mix + fade).min(1.0)
             } else {
-                sample_at(&self.sample, self.voices[i].pos)
+                (v.mix - fade).max(0.0)
             };
-            let s = raw * win_at(&self.window, ph) * self.voices[i].gain;
-            accl += s * self.voices[i].panl;
-            accr += s * self.voices[i].panr;
+            if v.mix > 0.0 {
+                let raw = if self.live {
+                    sample_at_wrapped(&self.sample, v.pos)
+                } else {
+                    sample_at(&self.sample, v.pos)
+                };
+                let s = raw * win_at(&self.window, ph) * v.gain * v.mix;
+                accl += s * v.panl;
+                accr += s * v.panr;
+            }
+            // Unselected candidates keep advancing, including their bounces.
             self.voices[i].pos += self.voices[i].step;
             if self.live && self.voices[i].pos >= self.sample.len() as f32 {
                 self.voices[i].pos -= self.sample.len() as f32;
@@ -664,6 +767,47 @@ mod tests {
         (0..n)
             .map(|i| (2.0 * PI * freq * i as f32 / sr).sin())
             .collect()
+    }
+
+    #[test]
+    fn default_b_selects_36_and_produces_audio() {
+        for sr in [44100.0, 48000.0, 96000.0] {
+            let mut e = Engine::new(sr);
+            let _ = e.load(sine_scene(44100, 220.0, 44100.0), 44100.0);
+            let mut peak = 0.0f32;
+            for _ in 0..(sr as usize / 4) {
+                let (l, r) = e.tick();
+                assert!(l.is_finite() && r.is_finite());
+                peak = peak.max(l.abs());
+            }
+            assert!(peak > 0.001);
+            assert!(e.nactive > TOP);
+            e.select_b();
+            let selected = e.active[..e.nactive].iter().filter(|&&i| e.voices[i].selected);
+            assert_eq!(selected.count(), TOP);
+        }
+    }
+
+    #[test]
+    fn b_prefers_sustained_energy_and_invalidates_cached_power() {
+        let mut e = Engine::new(48000.0);
+        let mut sample = vec![0.0; HOP * 2 + 1];
+        sample[HOP..].fill(0.8);
+        let _ = e.load(sample, 48000.0);
+        for k in 0..=TOP {
+            e.place(if k == 0 { 256.0 } else { 768.0 }, 0);
+            e.voices[k].id = 1; // isolate energy from deterministic priority
+        }
+        e.select_b();
+        assert!(!e.voices[0].selected);
+        assert!(e.voices[1..=TOP].iter().all(|v| v.selected));
+        let _ = e.begin_live_capture(vec![0.0; HOP + 1], 48000.0);
+        assert_eq!(e.bin_power(1), 0.0);
+        for _ in 0..=HOP { e.push_input(1.0); }
+        assert_eq!(e.bin_power(1), 1.0);
+        assert_eq!(e.bin_power(0), 1.0);
+        e.push_input(0.0);
+        assert!(e.bin_power(0) < 1.0);
     }
 
     #[test]
