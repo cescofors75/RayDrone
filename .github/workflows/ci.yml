@@ -18,6 +18,9 @@ jobs:
       - name: Build wasm engine
         run: bash wasm/build.sh
 
+      - name: Test Convergence Lab
+        run: node formal/check.cjs
+
       - name: Check JS syntax
         run: |
           node --check wasm/processor.js

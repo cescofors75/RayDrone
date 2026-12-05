@@ -967,7 +967,7 @@
     <section class="scene-panel lab-panel advanced-only">
         <div class="section-header">
             <span class="section-title">Convergence Lab</span>
-            <p class="section-subtitle">Empirical proof: the stochastic render converges to a deterministic target with error ~ 1/√N</p>
+            <p class="section-subtitle">Fixed-grain experiment · RMS error across samples and trials</p>
         </div>
 
         <div class="lab-grid">
@@ -978,10 +978,9 @@
 
             <div class="lab-side">
                 <p class="lab-explain">
-                    The target is the exact integral <code>∫ p(τ)·source(τ) dτ</code>
-                    — a deterministic, blurred grain. Each ray is a Monte Carlo estimator
-                    of that integral. If the theory is real, the error falls as 1/√N and
-                    variance-reduction (stratified / importance) sits below random.
+                    The target is a discrete triangular average of the source, windowed by Hann.
+                    The 1/√N reference assumes unbiased, independent random rays.
+                    Other slopes depend on the signal and sampling method.
                 </p>
                 <button id="lab-run" class="btn-audition">▶ Correr test de convergencia</button>
                 <div id="lab-readout" class="lab-readout">Carga un audio y corre el test para ver la curva.</div>
@@ -2271,8 +2270,7 @@
             if (idx !== -1) activeSources.splice(idx, 1);
 
             // ── REBOTE (Russian roulette): el camino sobrevive con probabilidad = reflCoeff.
-            // Mantener la ganancia constante (no multiplicar por refl) hace el estimador
-            // insesgado: la energía esperada de la cola = vol · Σ reflCoeff^d, que converge.
+            // Sin pérdidas de voces, la probabilidad ideal de llegar al rebote d es reflCoeff^d.
             // El slider de rebotes actúa como tope de profundidad (seguridad).
             if (bouncesLeft > 0 && isPlaying && Math.random() < reflCoeff
                 && activeSources.length < MAX_SIMULTANEOUS_SOURCES) {
@@ -2336,7 +2334,7 @@
     }
 
     // Inversa de la CDF de una distribución triangular en [-A, A] (pico en 0).
-    // Sirve tanto en segundos (motor) como en muestras (lab): la unidad es la de A.
+    // En vivo la apertura se expresa en segundos. El Lab usa labOffset.
     function triInvCDF(u, A) {
         return u < 0.5 ? -A + A * Math.sqrt(2 * u) : A - A * Math.sqrt(2 * (1 - u));
     }
@@ -2369,9 +2367,7 @@
 
     // ════════════════════════════════════════════════════════════════
     //  CONVERGENCE LAB
-    //  Demuestra que el render estocástico converge a un objetivo
-    //  determinista con error ~ 1/√N (la propiedad real del ray tracing),
-    //  y que stratified / importance reducen la varianza.
+    //  Error de un grano fijo frente al objetivo discreto.
     // ════════════════════════════════════════════════════════════════
 
     const LAB_GRAIN = 4096;                // longitud del grano de prueba (muestras)
@@ -2409,7 +2405,7 @@
     }
 
     // Objetivo determinista: target[n] = w[n] · Σ_k p(k)·source[f0+k+n].
-    // Es exactamente la integral ∫ p(τ) source(τ+n) dτ que los rayos estiman.
+    // Es una suma discreta sobre los desplazamientos enteros.
     function computeLabTarget(f0, A) {
         const D = LAB_GRAIN, w = getLabHann();
         const out = new Float32Array(D);
@@ -2465,6 +2461,22 @@
         return { pmass, qmass, cum };
     }
 
+    // Invert the discrete Lab CDF. A is a positive integer.
+    function labOffset(u, A) {
+        const total = A*A;
+        const rank = Math.min(Math.floor(u*total), total-1);
+        let lo = 1-A, hi = A-1;
+        while (lo < hi) {
+            const k = lo + Math.floor((hi-lo)/2);
+            const j = k < 0 ? A+k : A-k-1;
+            const count = j*(j+1)/2;
+            const through = k < 0 ? count : total-count;
+            if (rank < through) hi = k;
+            else lo = k+1;
+        }
+        return lo;
+    }
+
     // Estimador Monte Carlo. method: 'random' | 'stratified' | 'qmc' | 'importance'
     function labEstimate(f0, A, N, method, imp) {
         const D = LAB_GRAIN, w = getLabHann();
@@ -2491,7 +2503,7 @@
 
         for (let i = 0; i < N; i++) {
             const u = sampleU(method, i, N, rot);
-            const k = Math.round(triInvCDF(u, A));
+            const k = labOffset(u, A);
             const base = f0 + k;
             for (let n = 0; n < D; n++) out[n] += srcSample(base + n);
         }
@@ -2539,9 +2551,9 @@
                 curves[m] = LAB_NS.map((N) => {
                     let acc = 0;
                     for (let t = 0; t < LAB_TRIALS; t++) {
-                        acc += labRmsError(labEstimate(f0, A, N, m, imp), target);
+                        acc += labRmsError(labEstimate(f0, A, N, m, imp), target) ** 2;
                     }
-                    return acc / LAB_TRIALS;
+                    return Math.sqrt(acc / LAB_TRIALS);
                 });
             }
 
@@ -2567,7 +2579,7 @@
             `<span style="color:#ff6b6b">random ${slopeR.toFixed(3)}</span> ` +
             `<span style="color:#8a99ad">(ideal −0.500)</span> · ` +
             `<span style="color:#7aa2ff">qmc ${slopeQ.toFixed(3)}</span> ` +
-            `<span style="color:#8a99ad">(→ −1 ideal)</span><br>` +
+            `<span style="color:#8a99ad">(medido)</span><br>` +
             `Error RMS @N=${labCurves.Ns[last]} — ` +
             `<span style="color:#ff6b6b">random ${fmt(labCurves.random[last])}</span> · ` +
             `<span style="color:#00ffcc">strat ${fmt(labCurves.stratified[last])}</span> · ` +

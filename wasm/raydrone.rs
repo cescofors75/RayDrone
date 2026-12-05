@@ -1024,12 +1024,25 @@ fn fract64(x: f64) -> f64 {
 }
 
 #[inline]
-fn roundi(x: f32) -> i64 {
-    if x >= 0.0 {
-        (x + 0.5) as i64
-    } else {
-        -(((-x) + 0.5) as i64)
+fn lab_uniform() -> f64 {
+    // Keep all 32 random bits: f32 can round up to 1 and skip CDF ranks.
+    unsafe { raydrone_core::xorshift32(&mut RNG) as f64 / 4_294_967_296.0 }
+}
+
+#[inline]
+fn lab_offset(u: f64, a: i32) -> i64 {
+    // Invert the discrete Lab CDF. 1 <= a <= LAB_AMAX (6600).
+    let total = a * a;
+    let rank = ((u * total as f64) as i32).min(total - 1);
+    let (mut lo, mut hi) = (1 - a, a - 1);
+    while lo < hi {
+        let k = lo + (hi - lo) / 2;
+        let j = if k < 0 { a + k } else { a - k - 1 };
+        let count = j * (j + 1) / 2;
+        let through = if k < 0 { count } else { total - count };
+        if rank < through { hi = k; } else { lo = k + 1; }
     }
+    lo as i64
 }
 
 #[inline]
@@ -1158,7 +1171,7 @@ pub extern "C" fn lab_estimate(f0: i32, a: i32, n_rays: u32, method: u32, sd: u3
         for m in 0..LAB_D {
             LAB_EST[m] = 0.0;
         }
-        let rot = rng01() as f64;
+        let rot = lab_uniform();
         if method == 3 {
             let len = (2 * a + 1) as usize;
             for i in 0..n {
@@ -1170,7 +1183,7 @@ pub extern "C" fn lab_estimate(f0: i32, a: i32, n_rays: u32, method: u32, sd: u3
                 // kernel triangular vale exactamente 0 → p = q = 0 y 0/0 = NaN
                 // envenenaría la estimación entera. Un bin de masa nula no
                 // debería poder salir elegido: su peso correcto es 0, así que
-                // se descarta la muestra (equivale a wi = 0, sin sesgo).
+                // se descarta la muestra (evita NaN, pero puede introducir sesgo numérico).
                 let qm = LAB_QM[idx];
                 if qm <= 0.0 {
                     continue;
@@ -1200,14 +1213,14 @@ pub extern "C" fn lab_estimate(f0: i32, a: i32, n_rays: u32, method: u32, sd: u3
             }
         } else {
             for i in 0..n {
-                let u: f32 = match method {
-                    1 => ((i as f32) + rng01()) / (n as f32),
+                let u = match method {
+                    1 => (i as f64 + lab_uniform()) / n as f64,
                     // f64: con N grande, la fase de Kronecker en f32 perdería la
                     // estructura de baja discrepancia.
-                    2 => fract64(rot + (i as f64) * LAB_GOLDEN64) as f32,
-                    _ => rng01(),
+                    2 => fract64(rot + (i as f64) * LAB_GOLDEN64),
+                    _ => lab_uniform(),
                 };
-                let k = roundi(tri_inv(u) * (a as f32));
+                let k = lab_offset(u, a);
                 let b = f0 as i64 + k;
                 for m in 0..LAB_D {
                     LAB_EST[m] += lab_s(b + m as i64);
