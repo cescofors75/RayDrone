@@ -413,8 +413,8 @@ impl Plugin for RayDrone {
             }
         }
 
-        // A bypassed block still carries MIDI, even when it has zero frames.
-        if self.params.bypass.value() {
+        // Some hosts flush MIDI in an empty block, also during bypass.
+        if self.params.bypass.value() || buffer.samples() == 0 {
             while let Some(event) = context.next_event() {
                 self.handle_note(event);
             }

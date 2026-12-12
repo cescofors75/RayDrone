@@ -131,6 +131,8 @@ pub struct Engine {
     // Held-note pitch ratios (MIDI / on-screen piano). Empty = unison drone;
     // otherwise each grain picks one → play the drone as chords.
     key_ratios: Vec<f32>,
+    key_mask: [bool; 128],
+    key_root: u8,
     next_id: u32,
     until_selection: f32,
     power: Vec<(usize, f32)>,
@@ -188,6 +190,8 @@ impl Engine {
             live: false,
             cap_w: 0,
             key_ratios: Vec::with_capacity(128),
+            key_mask: [false; 128],
+            key_root: 60,
             next_id: 0,
             until_selection: 0.0,
             power: vec![(usize::MAX, 0.0); CACHE],
@@ -258,6 +262,7 @@ impl Engine {
     }
 
     pub fn reset(&mut self) {
+        self.key_mask.fill(false);
         self.key_ratios.clear();
         self.reset_runtime(true);
     }
@@ -319,6 +324,12 @@ impl Engine {
     /// Set the currently held notes (128-entry mask). `root` is the note that
     /// plays the scene at its natural pitch (unison). Empty mask = unison drone.
     pub fn set_keys(&mut self, mask: &[bool; 128], root: u8) {
+        // Hosts send the same held chord every block. Only rebuild on changes.
+        if self.key_root == root && self.key_mask == *mask {
+            return;
+        }
+        self.key_mask = *mask;
+        self.key_root = root;
         self.key_ratios.clear();
         for (n, &on) in mask.iter().enumerate() {
             if on {
@@ -980,5 +991,69 @@ mod tests {
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
             .unwrap();
         assert_eq!(peak_bin, 0);
+    }
+}
+
+#[cfg(test)]
+mod stress {
+    use super::*;
+
+    #[test]
+    fn held_chord_tracks_root_and_reset_without_reallocation() {
+        let mut e = Engine::new(48000.0);
+        let storage = e.key_ratios.as_ptr();
+        let mut keys = [false; 128];
+        keys[60] = true;
+        for root in [60, 60, 48, 72, 60] {
+            e.set_keys(&keys, root);
+            assert_eq!(e.key_ratios, [semitone_ratio(60 - root as i32)]);
+        }
+        e.reset();
+        e.set_keys(&keys, 60);
+        assert_eq!(e.key_ratios, [1.0]);
+        e.set_keys(&[true; 128], 60);
+        assert_eq!(e.key_ratios.len(), 128);
+        assert_eq!(storage, e.key_ratios.as_ptr());
+    }
+
+    #[test]
+    fn voice_pool_is_a_partition_under_pressure_and_recycling() {
+        for sr in [8000.0, 44100.0, 48000.0, 96000.0, 192000.0] {
+            let mut e = Engine::new(sr);
+            let _ = e.begin_live_capture(vec![0.0; 521], sr);
+            e.set_density(100_000.0);
+            e.set_bounce(6);
+            e.set_reflect(1.0);
+            for block in 0..96 {
+                if block == 48 { e.reset(); }
+                for n in 0..127 {
+                    e.push_input(if n == 4 { f32::NAN } else { (n as f32 * 0.3).sin() });
+                    let (l,r) = e.tick();
+                    assert!(l.is_finite() && r.is_finite());
+                }
+                assert_eq!(e.nactive + e.nfree, MAX_VOICES);
+                let mut seen = [false; MAX_VOICES];
+                for &i in e.active[..e.nactive].iter().chain(&e.free[..e.nfree]) {
+                    assert!(!seen[i]);
+                    seen[i] = true;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alternating_live_and_file_scenes_remain_finite() {
+        let mut e = Engine::new(48000.0);
+        for size in [0, 1, 2, 3, 4, 17, 512, 513, 8191] {
+            for live in [true, false] {
+                let buf = vec![0.2; size];
+                let _ = if live { e.begin_live_capture(buf, 44100.0) } else { e.load(buf, 44100.0) };
+                for _ in 0..1024 {
+                    e.push_input(f32::INFINITY);
+                    let (l,r) = e.tick();
+                    assert!(l.is_finite() && r.is_finite());
+                }
+            }
+        }
     }
 }

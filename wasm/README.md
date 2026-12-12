@@ -409,3 +409,25 @@ Motor con paridad casi completa con la versión JS:
 Paridad completa con la versión JS. La compilación local se valida con
 `build.ps1` en Windows o `build.sh` en macOS/Linux, y `node test_engine.mjs`
 ejecuta la suite funcional del DSP compilado.
+
+## Regresión y rendimiento
+
+Ejecuta estos comandos desde la raíz de RayDrone después de `node wasm/test_all.mjs`.
+
+| Comando | Comprobación |
+| --- | --- |
+| `node formal/compare.cjs` | Huella SHA-256 de los dos canales de cada modo B, con muestra y semilla fijas. |
+| `node tools/bench.mjs anterior.wasm` | Cinco rondas alternando motores, igualdad de PCM y errores RMS, mediana y p95. Omite el argumento para medir solo el actual. |
+| `python tools/check_studio.py` | Chromium en escritorio y móvil simulado, grabación estéreo y CSV en silencio y a los 45 y 110 segundos. |
+| `python tools/check_package.py /ruta/raydrone-linux.zip` | Archivos, revisión, versión y hashes del ZIP correspondiente al commit local. |
+
+Para el navegador instala Playwright con `python -m pip install playwright==1.56.0`
+y `python -m playwright install chromium --only-shell`. Se puede indicar otro
+ejecutable con `CHROMIUM_BIN`. El test usa el servidor local de Python y audio
+sin salida a altavoces.
+
+El banco de pruebas mide el motor en Node, sin interfaz. Para el audio en vivo
+usa bloques de 128 muestras a 48 kHz. Para el laboratorio mide los cinco métodos
+con 2.048 rayos cada uno, sin incluir la preparación del objetivo. Los tiempos
+dependen del equipo. Las huellas de audio quedan fijadas en el repositorio y
+se revisan explícitamente cuando hay un cambio intencionado de sonido.

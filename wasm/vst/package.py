@@ -25,4 +25,4 @@ for path in [root / "LICENSE", Path("COPYING"), Path("THIRD_PARTY.md"), Path("Ca
 with (dest / "SHA256SUMS").open("w", encoding="utf-8", newline="\n") as out:
     for path in sorted(dest.rglob("*")):
         if path.is_file() and path != dest / "SHA256SUMS":
-            print(hashlib.sha256(path.read_bytes()).hexdigest(), " ", path.relative_to(dest).as_posix(), sep="", file=out)
+            print(hashlib.sha256(path.read_bytes()).hexdigest(), "  ", path.relative_to(dest).as_posix(), sep="", file=out)

@@ -192,14 +192,10 @@ to compile on every machine: the repo ships a GitHub Actions workflow
 ([`.github/workflows/build-vst.yml`](../../.github/workflows/build-vst.yml)) that
 builds all three automatically.
 
-**To publish a shareable release (recommended):**
-
-```sh
-git tag v0.3.0
-git push origin v0.3.0
-```
-
-GitHub then builds Windows, macOS (universal Intel+ARM) and Linux and attaches
+For a release, update the Cargo version and lockfile, add a matching
+`releases/vX.Y.Z.md`, and use the exact merge title `[release] RayDrone vX.Y.Z`
+on master or push the matching tag. CI waits for all platforms, the web checks
+and Lean, then checks the final archives and publishes the WASM module and
 three zips to a public **Release**:
 
 - `raydrone-windows.zip`
@@ -219,15 +215,10 @@ folder:
 Then rescan plugins in their DAW. (Each zip also contains a `RayDrone.clap` for
 CLAP hosts.)
 
-> **macOS note for your friends:** the build is unsigned, so Gatekeeper may block
-> it. Run once:
-> `xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/RayDrone.vst3`
-> And remember GarageBand/Logic won't see it — use a VST3 host (Reaper, Waveform
-> Free, Carla).
+> The builds are unsigned. macOS may block them. GarageBand and Logic require
+> Audio Units and cannot load these VST3/CLAP builds.
 
-You can also grab builds **without** cutting a release: go to the repo's
-**Actions** tab → the latest "Build VST plugin" run → download the artifacts
-(this requires a GitHub login).
+Build artifacts are available from the CI run in GitHub Actions before release.
 
 ## License
 

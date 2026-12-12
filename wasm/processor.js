@@ -17,6 +17,7 @@ class RayDroneProcessor extends AudioWorkletProcessor {
         this.outViewCount = 0;
         this.outLView = null;
         this.outRView = null;
+        this.cacheTelemetryViews();
         this.ex.set_output_sample_rate(sampleRate);
         this.ready = false;
         this.ex.seed(0x9e3779b9);
@@ -29,7 +30,7 @@ class RayDroneProcessor extends AudioWorkletProcessor {
         // Diagnóstico de rendimiento
         this.now = (typeof performance !== 'undefined' && performance.now) ? () => performance.now() : null;
         this.cpuAcc = 0;
-        this.cpuBlocks = 0;
+        this.intervalFrames = 0;
         this.lastSpawn = 0;
         this.spawnRateSmooth = 0;
         // Grabación de la salida del motor (export WAV); tope de seguridad 5 min.
@@ -60,11 +61,24 @@ class RayDroneProcessor extends AudioWorkletProcessor {
         }
     }
 
+    // Keep typed views across callbacks, but never across a memory.grow().
+    cacheTelemetryViews() {
+        const {buffer} = this.mem;
+        this.telemetryBuffer = buffer;
+        const ex = this.ex;
+        const cap = ex.slog_cap();
+        this.offsets = new Float32Array(buffer, ex.slog_ptr(), cap);
+        this.bands = new Float32Array(buffer, ex.slog_b_ptr(), cap);
+        this.ratios = new Float32Array(buffer, ex.slog_s_ptr(), cap);
+        this.focusPositions = new Float32Array(buffer, ex.foci_ptr(), ex.foci_cap());
+        this.focusWeights = new Float32Array(buffer, ex.foci_w_ptr(), ex.foci_cap());
+    }
+
     resetTelemetry() {
         this.lastW = this.ex.slog_w() >>> 0;
         this.lastSpawn = this.ex.spawn_count() >>> 0;
         this.spawnRateSmooth = 0;
-        this.blockCount = 0; this.cpuAcc = 0; this.cpuBlocks = 0;
+        this.blockCount = 0; this.cpuAcc = 0; this.intervalFrames = 0;
         this.rayOff.length = 0; this.rayBand.length = 0; this.rayRatio.length = 0;
     }
 
@@ -81,6 +95,7 @@ class RayDroneProcessor extends AudioWorkletProcessor {
             this.port.postMessage({ type: 'sampleinfo', used: len, total: d.data.length, truncated: d.data.length > cap });
         } else if (d.type === 'record') {
             if (d.on) {
+                if (this.recOn) return;
                 this.recOn = true;
                 this.recWrite = 0;
                 this.recFrames = 0;
@@ -163,19 +178,27 @@ class RayDroneProcessor extends AudioWorkletProcessor {
 
     recordBlock(left, right) {
         let sourceOffset = 0;
+        const limit = Math.floor(sampleRate * 300);
         while (sourceOffset < left.length) {
-            const count = Math.min(left.length - sourceOffset, this.recCapacity - this.recWrite);
-            this.recL.set(left.subarray(sourceOffset, sourceOffset + count), this.recWrite);
-            this.recR.set(right.subarray(sourceOffset, sourceOffset + count), this.recWrite);
+            const count = Math.min(left.length - sourceOffset, this.recCapacity - this.recWrite, limit - this.recFrames);
+            const whole = count === left.length;
+            this.recL.set(whole ? left : left.subarray(sourceOffset, sourceOffset + count), this.recWrite);
+            this.recR.set(whole ? right : right.subarray(sourceOffset, sourceOffset + count), this.recWrite);
             this.recWrite += count;
             this.recFrames += count;
             sourceOffset += count;
+            if (this.recFrames >= limit) {
+                this.recOn = false;
+                this.flushRec(true, true);
+                return;
+            }
             if (this.recWrite === this.recCapacity) this.flushRec(false, false);
         }
     }
 
     process(inputs, outputs) {
         const out = outputs[0];
+        if (!out?.[0]?.length) return true;
         const frames = out[0].length;
         if (this.ready) {
             // Cronometrar el render del motor (carga real del hilo de audio).
@@ -194,23 +217,16 @@ class RayDroneProcessor extends AudioWorkletProcessor {
                 out[0].set(this.outLView, offset);
                 if (out[1]) out[1].set(this.outRView, offset);
             }
-            if (this.now) { this.cpuAcc += this.now() - t0; this.cpuBlocks++; }
+            if (this.now) this.cpuAcc += this.now() - t0;
+            this.intervalFrames += frames;
+            if (this.recOn) this.recordBlock(out[0], out[1] || out[0]);
 
-            if (this.recOn) {
-                this.recordBlock(out[0], out[1] || out[0]);
-                if (this.recFrames >= sampleRate * 300) { // tope 5 min
-                    this.recOn = false;
-                    this.flushRec(true, true);
-                }
-            }
-
+            if (this.telemetryBuffer !== this.mem.buffer) this.cacheTelemetryViews();
             // Recoger rayos (offset + banda) para la visualización.
             const w = this.ex.slog_w() >>> 0;
             if (w !== this.lastW) {
-                const cap = this.ex.slog_cap();
-                const off = new Float32Array(this.mem.buffer, this.ex.slog_ptr(), cap);
-                const bnd = new Float32Array(this.mem.buffer, this.ex.slog_b_ptr(), cap);
-                const rat = new Float32Array(this.mem.buffer, this.ex.slog_s_ptr(), cap);
+                const off = this.offsets, bnd = this.bands, rat = this.ratios;
+                const cap = off.length;
                 let count = (w - this.lastW) >>> 0;
                 if (count > cap) count = cap;
                 for (let k = 0; k < count; k++) {
@@ -223,22 +239,21 @@ class RayDroneProcessor extends AudioWorkletProcessor {
             }
 
             if (++this.blockCount >= 16) {
-                const blocks = this.blockCount;
                 this.blockCount = 0;
                 const level = this.ex.out_level();
                 // ── Diagnóstico ──
-                const blockMs = frames / sampleRate * 1000;
-                const cpu = (this.now && this.cpuBlocks > 0) ? (this.cpuAcc / this.cpuBlocks) / blockMs * 100 : -1;
+                const interval = this.intervalFrames / sampleRate;
+                const cpu = this.now ? this.cpuAcc / (interval * 1000) * 100 : -1;
                 const voices = this.ex.active_voices();
                 const population = this.ex.ray_population();
                 const simulatedRays = this.ex.simulated_rays();
                 const sc = this.ex.spawn_count() >>> 0;
                 const spawnsDelta = (sc - this.lastSpawn) >>> 0;
                 this.lastSpawn = sc;
-                const spawnRateInstant = spawnsDelta / (blocks * frames / sampleRate);
+                const spawnRateInstant = spawnsDelta / interval;
                 this.spawnRateSmooth += (spawnRateInstant - this.spawnRateSmooth) * 0.2;
                 const spawnsPerSec = this.spawnRateSmooth;
-                this.cpuAcc = 0; this.cpuBlocks = 0;
+                this.cpuAcc = 0; this.intervalFrames = 0;
                 const perf = {
                     cpu, voices, simulatedRays, population, spawnsPerSec,
                     top36Retention: this.ex.top36_retention(),
@@ -257,9 +272,8 @@ class RayDroneProcessor extends AudioWorkletProcessor {
                 // Constelación de focos (solo en ambient): posición + peso de cada foco vivo.
                 let foci = null;
                 if (this.ambOn) {
-                    const cap = this.ex.foci_cap();
-                    const fp = new Float32Array(this.mem.buffer, this.ex.foci_ptr(), cap);
-                    const fw = new Float32Array(this.mem.buffer, this.ex.foci_w_ptr(), cap);
+                    const fp = this.focusPositions, fw = this.focusWeights;
+                    const cap = fp.length;
                     foci = this.foci;
                     foci.length = 0;
                     for (let i = 0; i < cap; i++) if (fw[i] > 0.004) foci.push(fp[i], fw[i]);
