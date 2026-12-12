@@ -15,7 +15,7 @@ jobs:
 
   build:
     timeout-minutes: 15
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -42,7 +42,12 @@ jobs:
       - name: Check real AudioWorklet, stereo recording and Lab CSV
         run: |
           python -m pip install playwright==1.56.0
-          python -m playwright install --with-deps chromium --only-shell
+          if command -v google-chrome >/dev/null; then
+            export CHROMIUM_BIN="$(command -v google-chrome)"
+            "$CHROMIUM_BIN" --version
+          else
+            python -m playwright install --with-deps chromium --only-shell
+          fi
           python tools/check_studio.py
 
       - name: Check JS syntax
