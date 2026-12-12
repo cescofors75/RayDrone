@@ -53,3 +53,8 @@ red808.ModelFile
 red80816steps.txt
 red808S3.txt
 **/desktop.ini
+
+/wasm/.build/
+/wasm/renders/
+/OpenStems
+*.lnk

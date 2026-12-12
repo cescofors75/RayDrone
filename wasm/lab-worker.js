@@ -12,9 +12,10 @@ onmessage = (e) => {
         const ex = inst.exports;
         const mem = ex.memory;
 
-        // Sample (truncado a la capacidad del motor, como en el worklet)
+        // La página envía solo la ventana que interviene en la integral.
         const cap = ex.sample_capacity();
-        const len = Math.min(d.sample.length, cap);
+        const len = d.sample.length;
+        if (len > cap) throw Error('Ventana fuera de capacidad');
         new Float32Array(mem.buffer, ex.sample_ptr(), len).set(d.sample.subarray(0, len));
         ex.set_sample(len, d.sampleRate);
 
@@ -46,10 +47,16 @@ onmessage = (e) => {
             curves[m.k] = ys;
         }
 
-        // Objetivo en f32 para el A/B audible en la página
-        const target = new Float32Array(D);
-        target.set(new Float32Array(mem.buffer, ex.lab_target_ptr(), D));
-        postMessage({ type: 'done', curves, target }, [target.buffer]);
+        // Compare the first random trial at both sizes using the measured engine.
+        const target = new Float32Array(mem.buffer, ex.lab_target_ptr(), D).slice();
+        function trial(N) {
+            const seed = ((d.seed ^ Math.imul(N, 2654435761)) + 1013904223) >>> 0;
+            ex.lab_estimate(d.f0, A, N, 0, seed);
+            return Float32Array.from(new Float64Array(mem.buffer, ex.lab_estimate_ptr(), D));
+        }
+        const noisy = trial(4), clean = trial(256);
+        postMessage({ type: 'done', curves, target, noisy, clean },
+            [target.buffer, noisy.buffer, clean.buffer]);
     } catch (err) {
         postMessage({ type: 'error', message: String((err && err.message) || err) });
     }

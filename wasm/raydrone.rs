@@ -1,14 +1,4 @@
-// RayDrone — motor granular continuo en Rust (no_std, sin dependencias).
-//
-// Cada grano es un "rayo" lanzado a un offset aleatorio dentro del cono de dispersión
-// alrededor del foco. Se mezclan muestra a muestra (sin nodos, sin tope de voces, sin
-// jitter). Incluye: muestreo random/stratified/QMC, aberración cromática por bandas,
-// rebotes (Russian roulette), autoevolución recursiva, paneo estéreo y octava (shimmer).
-//
-// Compilar (ver build.sh):
-//   rustc --edition 2021 --target wasm32-unknown-unknown -O -C panic=abort \
-//         --crate-type=cdylib raydrone.rs -o raydrone.wasm
-
+//! Grainray B. Build from the repository root with bash wasm/build.sh.
 #![no_std]
 #![allow(static_mut_refs)]
 
@@ -16,20 +6,24 @@
 // El crate es no_std y sin deps, así que el build de `rustc` crudo (sin Cargo) lo
 // enlaza vía `--extern raydrone_core=...` — ver build.sh. No toca crates.io.
 use raydrone_core::{
-    clampf, filter::Filter, sample_at as core_sample_at, soft, sqrtf, tri_inv,
-    win_at as core_win_at, DcBlocker, Reverb,
+    clampf, filter::Filter, selector::{self, GRID as GRID_BINS, HOP as POWER_HOP, TOP as TOP_K},
+    browser::{sample_at as core_sample_at, soft, sqrtf, tri_inv, win_at as core_win_at, DcBlocker},
 };
 
 use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    loop {}
+    core::arch::wasm32::unreachable()
 }
 
-const SAMPLE_CAP: usize = 4_000_000; // ~90 s @44.1k mono
+const SAMPLE_CAP: usize = 8_000_000; // ~180 s @44.1k mono; covers the complete default track
 const WIN: usize = 2048;
-const MAX_VOICES: usize = 512;
+const MAX_RAYS: usize = 8_000;
+const MAX_MIX: usize = TOP_K * 3;
+const CROSSFADE_S: f32 = selector::FADE_SECONDS;
+const TOP_MIX_COMP: f32 = 0.55;
+const MAX_VOICES: usize = MAX_RAYS;
 const BLOCK: usize = 256;
 const SLOG_CAP: usize = 512;
 
@@ -50,7 +44,9 @@ static mut GRAIN_RATE: f32 = 200.0;
 static mut GAIN: f32 = 0.3;
 static mut MASTER: f32 = 1.0;
 
-static mut SPAWN_ACC: f32 = 0.0;
+// Fixed candidate cloud for the instrument. SDK scenes specify births per second.
+static mut CLOUD: bool = false;
+static mut SPAWN_ACC: f64 = 0.0;
 static mut RNG: u32 = 0x1234_5678;
 
 // Muestreo: 0 random, 1 QMC, 2 stratified
@@ -136,9 +132,6 @@ static mut AMB_RATE: f32 = 0.4;    // nacimientos de focos por segundo
 static mut AMB_DIRTY: bool = true; // recolocar semillas
 static mut FOCI_ACC: f32 = 0.0;    // acumulador de nacimientos
 
-// Reverb (Freeverb-lite) y DC blocker viven en el kernel compartido `raydrone_core`
-// (el mismo código que enlaza el VST). Una sola instancia estática de cada uno.
-static mut REVERB: Reverb = Reverb::new();
 static mut DC: DcBlocker = DcBlocker::new();
 // Filtro resonante (SVF) con LFO sincronizable a BPM — vive en core::filter.
 static mut FILTER: Filter = Filter::new();
@@ -223,6 +216,32 @@ static mut SLOG_W: u32 = 0;
 
 // Diagnóstico de rendimiento
 static mut SPAWN_COUNT: u32 = 0; // total de granos disparados (para granos/seg)
+// Configuracion musical base. 8K queda disponible como comparacion/estres.
+static mut RAY_POPULATION: usize = 2_000;
+static mut TOP_COUNT: usize = 0;
+static mut TOP_INDEX: [u16; TOP_K] = [0; TOP_K];
+static mut TOP_ID: [u32; TOP_K] = [0; TOP_K];
+static mut TOP_SCORE: [f32; TOP_K] = [0.0; TOP_K];
+static mut TOP_MASK: [bool; MAX_RAYS] = [false; MAX_RAYS];
+static mut GRID_COUNT: [u16; GRID_BINS] = [0; GRID_BINS];
+static mut TOP_CHANGES: u32 = 0;
+static mut TOP_RETENTION: f32 = 1.0;
+static mut TOP_RETENTION_SUM: f64 = 0.0;
+static mut TOP_TRANSITIONS: u32 = 0;
+static mut TOP_ENTRIES: u32 = 0;
+static mut TOP_EXITS: u32 = 0;
+static mut NEXT_RAY_ID: u32 = 1;
+static mut RAY_UPDATE_HZ: f32 = 100.0;
+static mut RAY_UPDATE_ACC: f32 = 0.0;
+static mut TOP_INERTIA: f32 = selector::INERTIA;
+static mut MIX_INDEX: [u16; MAX_MIX] = [0; MAX_MIX];
+static mut MIX_COUNT: usize = 0;
+static mut TOP_METRIC_TICKS: u32 = 0;
+static mut TOP_PITCH_MEAN_SUM: f64 = 0.0;
+static mut TOP_PITCH_MEDIAN_SUM: f64 = 0.0;
+static mut TOP_AGE_MEAN_SUM: f64 = 0.0;
+static mut TOP_ENERGY_MEAN_SUM: f64 = 0.0;
+static mut TOP_DURATION_MEAN_SUM: f64 = 0.0;
 
 // ── Convergence Lab: el mismo ESTIMADOR del motor (mismo kernel triangular,
 // mismo objetivo g[n]), medible offline. Ojo con el matiz para el paper: los
@@ -253,6 +272,9 @@ static mut LAB_EMAX: f32 = 0.000_001;
 #[derive(Clone, Copy)]
 struct Voice {
     active: bool,
+    id: u32,
+    mix_gain: f32,
+    mix_target: f32,
     pos: f32,
     age: f32,
     inv_dur: f32,
@@ -268,6 +290,9 @@ struct Voice {
 
 static mut VOICES: [Voice; MAX_VOICES] = [Voice {
     active: false,
+    id: 0,
+    mix_gain: 0.0,
+    mix_target: 0.0,
     pos: 0.0,
     age: 0.0,
     inv_dur: 0.0,
@@ -337,8 +362,24 @@ fn reset_runtime_state() {
         }
         SLOG_W = 0;
         SPAWN_COUNT = 0;
+        TOP_COUNT = 0;
+        TOP_CHANGES = 0;
+        TOP_RETENTION = 1.0;
+        TOP_RETENTION_SUM = 0.0;
+        TOP_TRANSITIONS = 0;
+        TOP_ENTRIES = 0;
+        TOP_EXITS = 0;
+        NEXT_RAY_ID = 1;
+        RAY_UPDATE_ACC = 0.0;
+        MIX_COUNT = 0;
+        TOP_METRIC_TICKS = 0;
+        TOP_PITCH_MEAN_SUM = 0.0;
+        TOP_PITCH_MEDIAN_SUM = 0.0;
+        TOP_AGE_MEAN_SUM = 0.0;
+        TOP_ENERGY_MEAN_SUM = 0.0;
+        TOP_DURATION_MEAN_SUM = 0.0;
+        for i in 0..MAX_RAYS { TOP_MASK[i] = false; }
 
-        REVERB.reset();
         DC.reset();
         FILTER.reset();
     }
@@ -346,7 +387,7 @@ fn reset_runtime_state() {
 
 #[inline]
 fn rng01() -> f32 {
-    unsafe { raydrone_core::rng01(&mut RNG) }
+    unsafe { raydrone_core::browser::rng01(&mut RNG) }
 }
 
 #[inline]
@@ -377,7 +418,6 @@ fn update_coeffs() {
         A_HIGH = clampf(tp * 2500.0 / OUTPUT_SR, 0.0, 0.99);
         // DC blocker (~10 Hz) y longitudes de reverb escaladas al SR real.
         DC.set_sample_rate(OUTPUT_SR);
-        REVERB.set_sample_rate(OUTPUT_SR);
         FILTER.set_sample_rate(OUTPUT_SR);
     }
 }
@@ -438,8 +478,62 @@ pub extern "C" fn out_level() -> f32 {
 // Diagnóstico: nº de voces (rayos) activas mezcladas por bloque.
 #[no_mangle]
 pub extern "C" fn active_voices() -> u32 {
-    unsafe { NACTIVE as u32 }
+    unsafe { TOP_COUNT as u32 }
 }
+#[no_mangle]
+pub extern "C" fn simulated_rays() -> u32 { unsafe { NACTIVE as u32 } }
+#[no_mangle]
+pub extern "C" fn ray_population() -> u32 { unsafe { RAY_POPULATION as u32 } }
+#[no_mangle]
+pub extern "C" fn top36_changes() -> u32 { unsafe { TOP_CHANGES } }
+#[no_mangle]
+pub extern "C" fn top36_retention() -> f32 { unsafe { TOP_RETENTION } }
+#[no_mangle]
+pub extern "C" fn top36_mean_retention() -> f32 {
+    unsafe { if TOP_TRANSITIONS == 0 { 1.0 } else { (TOP_RETENTION_SUM / TOP_TRANSITIONS as f64) as f32 } }
+}
+#[no_mangle]
+pub extern "C" fn top36_entries() -> u32 { unsafe { TOP_ENTRIES } }
+#[no_mangle]
+pub extern "C" fn top36_exits() -> u32 { unsafe { TOP_EXITS } }
+#[no_mangle]
+pub extern "C" fn top36_transitions() -> u32 { unsafe { TOP_TRANSITIONS } }
+#[no_mangle]
+pub extern "C" fn set_ray_population(n: u32) {
+    unsafe { RAY_POPULATION = (n as usize).max(TOP_K).min(MAX_RAYS); }
+}
+#[no_mangle]
+pub extern "C" fn set_ray_update_hz(hz: f32) {
+    unsafe { RAY_UPDATE_HZ = if hz.is_finite() { clampf(hz, 1.0, 1000.0) } else { 100.0 }; }
+}
+#[no_mangle]
+pub extern "C" fn set_top36_inertia(amount: f32) {
+    unsafe {
+        TOP_INERTIA = if amount.is_finite() { clampf(amount, 0.0, 1.0) } else { 0.0 };
+        // Una nueva posición del control inicia una ventana estadística limpia.
+        TOP_RETENTION = 1.0;
+        TOP_RETENTION_SUM = 0.0;
+        TOP_TRANSITIONS = 0;
+        TOP_ENTRIES = 0;
+        TOP_EXITS = 0;
+    }
+}
+#[no_mangle]
+pub extern "C" fn top36_inertia() -> f32 { unsafe { TOP_INERTIA } }
+#[inline]
+fn metric_average(sum: f64) -> f32 {
+    unsafe { if TOP_METRIC_TICKS == 0 { 0.0 } else { (sum / TOP_METRIC_TICKS as f64) as f32 } }
+}
+#[no_mangle]
+pub extern "C" fn top36_pitch_mean() -> f32 { unsafe { metric_average(TOP_PITCH_MEAN_SUM) } }
+#[no_mangle]
+pub extern "C" fn top36_pitch_median() -> f32 { unsafe { metric_average(TOP_PITCH_MEDIAN_SUM) } }
+#[no_mangle]
+pub extern "C" fn top36_age_mean_s() -> f32 { unsafe { metric_average(TOP_AGE_MEAN_SUM) } }
+#[no_mangle]
+pub extern "C" fn top36_energy_mean() -> f32 { unsafe { metric_average(TOP_ENERGY_MEAN_SUM) } }
+#[no_mangle]
+pub extern "C" fn top36_effective_duration_mean_s() -> f32 { unsafe { metric_average(TOP_DURATION_MEAN_SUM) } }
 #[no_mangle]
 pub extern "C" fn spawn_count() -> u32 {
     unsafe { SPAWN_COUNT }
@@ -450,16 +544,29 @@ pub extern "C" fn spawn_count() -> u32 {
 pub extern "C" fn set_sample(len: usize, sr: f32) {
     unsafe {
         SAMPLE_LEN = if len > SAMPLE_CAP { SAMPLE_CAP } else { len };
-        SOURCE_SR = if sr.is_finite() && sr > 1.0 { sr } else { 44100.0 };
+        for x in &mut SAMPLE[..SAMPLE_LEN] { *x = raydrone_core::clean_audio(*x); }
+        SOURCE_SR = if sr.is_finite() && sr >= 8000.0 { sr.min(384000.0) } else { 44100.0 };
     }
     reset_runtime_state();
+    unsafe {
+        DIRECT_ON = 0; DIRECT_POS = 0.0; DIRECT_TONE = 0.0; DIRECT_PHASE = 0.0;
+        GRAIN_RATE = 0.0;
+        MOD_ENV = 0.0; MOD_PHASE = 0.0;
+        DELAY_L.fill(0.0); DELAY_R.fill(0.0); DELAY_W = 0;
+        RAY_L.fill(0.0); RAY_R.fill(0.0); RAY_W = 0;
+        RAY_TONE_L = 0.0; RAY_TONE_R = 0.0;
+        RES_L.fill(0.0); RES_R.fill(0.0); RES_W = 0;
+        PH_L.fill(0.0); PH_R.fill(0.0);
+        CHORUS_PHASE = 0.0; FLANGER_PHASE = 0.0; PHASER_PHASE = 0.0;
+    }
     build_energy();
+    build_live_power();
 }
 
 #[no_mangle]
 pub extern "C" fn set_output_sample_rate(sr: f32) {
     unsafe {
-        OUTPUT_SR = if sr.is_finite() && sr > 1.0 { sr } else { 44100.0 };
+        OUTPUT_SR = if sr.is_finite() && sr >= 8000.0 { sr.min(384000.0) } else { 44100.0 };
     }
     update_coeffs();
 }
@@ -523,9 +630,6 @@ pub extern "C" fn set_smart(on: u32) {
 pub extern "C" fn set_reverb(wet: f32) {
     unsafe {
         RAY_REVERB_WET = if wet.is_finite() { clampf(wet, 0.0, 0.82) } else { 0.0 };
-        // Compatibilidad ABI: mantenemos el objeto compartido, pero el campo
-        // de trayectorias de abajo es la única reverb audible en RayDrone.
-        REVERB.set_wet(0.0);
     }
 }
 
@@ -607,10 +711,18 @@ pub extern "C" fn set_params(focus: f32, aperture: f32, grain_ms: f32, grain_rat
         FOCUS = if focus.is_finite() { focus } else { 0.0 };
         APERTURE = if aperture.is_finite() { clampf(aperture, 0.0, 3600.0) } else { 0.0 };
         GRAIN_DUR = if grain_ms.is_finite() { clampf(grain_ms, 1.0, 10_000.0) * 0.001 } else { 0.15 };
+        CLOUD = false;
         GRAIN_RATE = if grain_rate.is_finite() { clampf(grain_rate, 0.0, 100_000.0) } else { 0.0 };
+        if GRAIN_RATE == 0.0 { SPAWN_ACC = 0.0; }
         GAIN = if gain.is_finite() { clampf(gain, 0.0, 8.0) } else { 0.0 };
         MASTER = if master.is_finite() { clampf(master, 0.0, 8.0) } else { 0.0 };
     }
+}
+
+#[no_mangle]
+pub extern "C" fn set_cloud(focus: f32, aperture: f32, grain_ms: f32, active: f32, gain: f32, master: f32) {
+    set_params(focus, aperture, grain_ms, active, gain, master);
+    unsafe { CLOUD = true; SPAWN_ACC = 0.0; }
 }
 
 #[no_mangle]
@@ -1123,7 +1235,7 @@ pub extern "C" fn lab_imp_build(f0: i32, a: i32) {
                 s += v * v;
                 n += stride;
             }
-            let e = sqrtf(s / (taps as f32)) + 0.000_001;
+            let e = raydrone_core::sqrtf(s / (taps as f32)) + 0.000_001;
             LAB_EN[idx] = e;
             if e > LAB_EMAX {
                 LAB_EMAX = e;
@@ -1175,7 +1287,7 @@ pub extern "C" fn lab_estimate(f0: i32, a: i32, n_rays: u32, method: u32, sd: u3
         if method == 3 {
             let len = (2 * a + 1) as usize;
             for i in 0..n {
-                let u = ((i as f32) + rng01()) / (n as f32);
+                let u = ((i as f32) + raydrone_core::rng01(&mut RNG)) / (n as f32);
                 let idx = lab_cum_search(len, u);
                 // Borde f32: con N grande, u puede redondear a 1.0 (o superar el
                 // máximo de la CDF, que es una suma acumulada en f32) y la
@@ -1201,7 +1313,7 @@ pub extern "C" fn lab_estimate(f0: i32, a: i32, n_rays: u32, method: u32, sd: u3
             }
         } else if method == 4 {
             for _ in 0..n {
-                let idx = lab_cum_search((2 * a + 1) as usize, rng01());
+                let idx = lab_cum_search((2 * a + 1) as usize, raydrone_core::rng01(&mut RNG));
                 let b = f0 as i64 + idx as i64 - a as i64;
                 for m in 0..LAB_D {
                     LAB_EST[m] += lab_s(b + m as i64);
@@ -1242,8 +1354,14 @@ pub extern "C" fn lab_rms() -> f32 {
             let d = LAB_EST[m] - LAB_TGT[m];
             s += d * d;
         }
-        sqrtf((s / (LAB_D as f64)) as f32)
+        raydrone_core::sqrtf((s / (LAB_D as f64)) as f32)
     }
+}
+
+/// Raw f64 estimates are copied in the worker, never in the AudioWorklet.
+#[no_mangle]
+pub extern "C" fn lab_estimate_ptr() -> *const f64 {
+    unsafe { LAB_EST.as_ptr() }
 }
 
 #[inline]
@@ -1307,8 +1425,9 @@ fn material_sample(i: usize, x: f32) -> f32 {
             1 => { let d = x - VOICES[i].tone; VOICES[i].tone += 0.12 * d; x + d * 1.6 },
             // Madera: resonador medio cálido, con una pequeña parte directa.
             2 => { VOICES[i].tone += 0.045 * (x - VOICES[i].tone); VOICES[i].tone * 0.86 + x * 0.14 },
-            // Cristal: lectura limpia y resonante; su duración se amplía al nacer.
-            3 => { VOICES[i].tone += 0.22 * (x - VOICES[i].tone); x * 0.82 + VOICES[i].tone * 0.42 },
+            // Cristal: conserva transitorios brillantes y reduce el cuerpo.
+            // Ganancia aproximadamente unitaria: color, no más saturación.
+            3 => { let d = x - VOICES[i].tone; VOICES[i].tone += 0.04 * d; x * 0.90 + d * 0.65 },
             // Agua: filtro suave y una ondulación lenta por la edad del rayo.
             4 => { VOICES[i].tone += 0.09 * (x - VOICES[i].tone); x * (0.82 + 0.18 * tri_inv((VOICES[i].age * 0.00037) % 1.0)) + VOICES[i].tone * 0.35 },
             // Plasma: no linealidad contenida, rica sin convertir el bus en ruido.
@@ -1326,7 +1445,7 @@ fn direct_material(x: f32) -> f32 {
         let shaped = match MATERIAL {
             1 => { let d = x - DIRECT_TONE; DIRECT_TONE += 0.12 * d; x + d * 1.6 },
             2 => { DIRECT_TONE += 0.045 * (x - DIRECT_TONE); DIRECT_TONE * 0.86 + x * 0.14 },
-            3 => { DIRECT_TONE += 0.22 * (x - DIRECT_TONE); x * 0.82 + DIRECT_TONE * 0.42 },
+            3 => { let d = x - DIRECT_TONE; DIRECT_TONE += 0.04 * d; x * 0.90 + d * 0.65 },
             4 => { DIRECT_TONE += 0.09 * (x - DIRECT_TONE); x * (0.82 + 0.18 * tri_inv(DIRECT_PHASE)) + DIRECT_TONE * 0.35 },
             5 => x + (x - x * x * x) * 0.75,
             _ => x,
@@ -1479,12 +1598,18 @@ fn log_push(off_sec: f32, band: u8, ratio: f32) {
 fn alloc_voice() -> usize {
     unsafe {
         ensure_voice_init();
-        if NFREE > 0 {
+        if NFREE > 0 && NACTIVE < RAY_POPULATION {
             NFREE -= 1;
             let slot = FREE[NFREE] as usize;
             ACTIVE[NACTIVE] = slot as u16;
             NACTIVE += 1;
             return slot;
+        }
+        // Una poblacion simulada llena debe permanecer estable hasta que un
+        // rayo termine. Robar/reiniciar a grain rates altos mantendria todas
+        // las Hann cerca de fase cero y produciria renders practicamente mudos.
+        if NACTIVE >= RAY_POPULATION {
+            return MAX_VOICES;
         }
         // Sin slots libres: robar la voz más APAGADA (fase más avanzada → la cola
         // de la Hann está cerca de 0) en vez de la más vieja → robo sin click.
@@ -1502,11 +1627,155 @@ fn alloc_voice() -> usize {
     }
 }
 
+// Cached mean square in equal-width source bins. Interpolate the POWER
+// between windows, then take its root. A zero crossing cannot evict a
+// sustained tone on the strength of a single instantaneous sample.
+const POWER_BINS: usize = (SAMPLE_CAP + POWER_HOP - 1) / POWER_HOP;
+static mut BIN_POWER: [f32; POWER_BINS] = [0.0; POWER_BINS];
+
+fn build_live_power() {
+    unsafe {
+        for (i, chunk) in SAMPLE[..SAMPLE_LEN].chunks(POWER_HOP).enumerate() {
+            let mut sum = 0.0;
+            for &x in chunk { sum += x * x; }
+            BIN_POWER[i] = sum / chunk.len() as f32;
+        }
+    }
+}
+
+#[inline]
+fn live_rms(pos: f32) -> f32 {
+    unsafe {
+        if SAMPLE_LEN == 0 { return 0.0; }
+        let last = (SAMPLE_LEN - 1) / POWER_HOP;
+        let x = (pos / POWER_HOP as f32 - 0.5).max(0.0).min(last as f32);
+        let i = x as usize;
+        let fraction = x - i as f32;
+        sqrtf((1.0-fraction)*BIN_POWER[i] + fraction*BIN_POWER[(i+1).min(last)])
+    }
+}
+
+// Min-heap acotado: seleccion parcial O(N log 36), sin ordenar la poblacion.
+// El grid uniforme aporta una estimacion local de densidad en O(N).
+fn select_top36() {
+    unsafe {
+        let old = TOP_ID;
+        let old_count = TOP_COUNT;
+        for k in 0..MIX_COUNT { VOICES[MIX_INDEX[k] as usize].mix_target = 0.0; }
+        for b in 0..GRID_BINS { GRID_COUNT[b] = 0; }
+        let span = (SAMPLE_LEN.saturating_sub(1) as f32).max(1.0);
+        for k in 0..NACTIVE {
+            let i = ACTIVE[k] as usize;
+            let b = (((VOICES[i].pos / span) * GRID_BINS as f32) as usize).min(GRID_BINS - 1);
+            GRID_COUNT[b] = GRID_COUNT[b].saturating_add(1);
+        }
+        TOP_COUNT = 0;
+        for k in 0..NACTIVE {
+            let i = ACTIVE[k] as usize;
+            let v = VOICES[i];
+            let ph = clampf(v.age * v.inv_dur, 0.0, 1.0);
+            let b = (((v.pos / span) * GRID_BINS as f32) as usize).min(GRID_BINS - 1);
+            let local = GRID_COUNT[b] as f32
+                + if b > 0 { GRID_COUNT[b - 1] as f32 * 0.5 } else { 0.0 }
+                + if b + 1 < GRID_BINS { GRID_COUNT[b + 1] as f32 * 0.5 } else { 0.0 };
+            let energy = live_rms(v.pos);
+            let envelope = core_win_at(&WINDOW, ph);
+            // La inercia introduce histeresis barata: conservar un candidato
+            // debe superar a uno nuevo por menos margen, sin crear mas voces.
+            let score = selector::score(v.id, energy, envelope, local, TOP_MASK[i], TOP_INERTIA);
+            if TOP_COUNT < TOP_K {
+                let mut p = TOP_COUNT;
+                TOP_INDEX[p] = i as u16; TOP_SCORE[p] = score; TOP_COUNT += 1;
+                while p > 0 {
+                    let parent = (p - 1) / 2;
+                    if TOP_SCORE[parent] <= TOP_SCORE[p] { break; }
+                    TOP_SCORE.swap(parent, p); TOP_INDEX.swap(parent, p); p = parent;
+                }
+            } else if score > TOP_SCORE[0] {
+                TOP_SCORE[0] = score; TOP_INDEX[0] = i as u16;
+                let mut p = 0usize;
+                loop {
+                    let l = p * 2 + 1; if l >= TOP_K { break; }
+                    let r = l + 1;
+                    let c = if r < TOP_K && TOP_SCORE[r] < TOP_SCORE[l] { r } else { l };
+                    if TOP_SCORE[p] <= TOP_SCORE[c] { break; }
+                    TOP_SCORE.swap(p, c); TOP_INDEX.swap(p, c); p = c;
+                }
+            }
+        }
+        for i in 0..MAX_RAYS { TOP_MASK[i] = false; }
+        for k in 0..TOP_COUNT { TOP_MASK[TOP_INDEX[k] as usize] = true; }
+        for k in 0..TOP_COUNT { TOP_ID[k] = VOICES[TOP_INDEX[k] as usize].id; }
+        for k in 0..TOP_COUNT {
+            let i = TOP_INDEX[k] as usize;
+            VOICES[i].mix_target = 1.0;
+            let mut present = false;
+            for j in 0..MIX_COUNT { if MIX_INDEX[j] as usize == i { present = true; break; } }
+            if !present && MIX_COUNT < MAX_MIX { MIX_INDEX[MIX_COUNT] = i as u16; MIX_COUNT += 1; }
+        }
+        let mut retained = 0usize;
+        for k in 0..TOP_COUNT {
+            for j in 0..old_count {
+                if old[j] == TOP_ID[k] { retained += 1; break; }
+            }
+        }
+        // Medimos unicamente transiciones Top-36 completas: retained / 36.
+        // El calentamiento y los conjuntos parciales no sesgan la poblacion.
+        if old_count == TOP_K && TOP_COUNT == TOP_K {
+            TOP_RETENTION = retained as f32 / TOP_K as f32;
+            TOP_RETENTION_SUM += TOP_RETENTION as f64;
+            TOP_TRANSITIONS = TOP_TRANSITIONS.wrapping_add(1);
+            TOP_ENTRIES = TOP_ENTRIES.wrapping_add((TOP_COUNT - retained) as u32);
+            TOP_EXITS = TOP_EXITS.wrapping_add((old_count - retained) as u32);
+            if retained != old_count || retained != TOP_COUNT {
+                TOP_CHANGES = TOP_CHANGES.wrapping_add(1);
+            }
+        }
+
+        // Descriptores fisicos del conjunto audible. Se acumulan por update
+        // para que cada render produzca una unica fila comparable.
+        if TOP_COUNT == TOP_K {
+            let mut pitches = [0.0f32; TOP_K];
+            let mut pitch_sum = 0.0f64;
+            let mut age_sum = 0.0f64;
+            let mut energy_sum = 0.0f64;
+            let mut duration_sum = 0.0f64;
+            let sr_ratio = (SOURCE_SR / OUTPUT_SR).max(0.000_001);
+            for k in 0..TOP_K {
+                let v = VOICES[TOP_INDEX[k] as usize];
+                let pitch = v.step / sr_ratio;
+                let ph = clampf(v.age * v.inv_dur, 0.0, 1.0);
+                let energy = if SAMPLE_LEN >= 2 {
+                    let x = core_sample_at(&SAMPLE[..SAMPLE_LEN], v.pos);
+                    if x < 0.0 { -x } else { x }
+                } else { 0.0 };
+                pitches[k] = pitch;
+                pitch_sum += pitch as f64;
+                age_sum += (v.age / OUTPUT_SR) as f64;
+                energy_sum += energy as f64;
+                duration_sum += ((1.0 - ph) / (v.inv_dur * OUTPUT_SR).max(0.000_001)) as f64;
+            }
+            // Insertion sort de 36 valores; nunca se ordena la poblacion N.
+            for i in 1..TOP_K {
+                let value = pitches[i];
+                let mut j = i;
+                while j > 0 && pitches[j - 1] > value { pitches[j] = pitches[j - 1]; j -= 1; }
+                pitches[j] = value;
+            }
+            TOP_METRIC_TICKS = TOP_METRIC_TICKS.wrapping_add(1);
+            TOP_PITCH_MEAN_SUM += pitch_sum / TOP_K as f64;
+            TOP_PITCH_MEDIAN_SUM += ((pitches[TOP_K / 2 - 1] + pitches[TOP_K / 2]) * 0.5) as f64;
+            TOP_AGE_MEAN_SUM += age_sum / TOP_K as f64;
+            TOP_ENERGY_MEAN_SUM += energy_sum / TOP_K as f64;
+            TOP_DURATION_MEAN_SUM += duration_sum / TOP_K as f64;
+        }
+    }
+}
+
 // Coloca un grano (usado por granos nuevos y rebotes). Decide octava, transposición y paneo.
 fn place(pos: f32, band: u8, depth: u32) {
     unsafe {
-        let material_dur = if MATERIAL == 3 { 1.0 + MATERIAL_AMOUNT * 1.5 } else { 1.0 };
-        let dur_samp = GRAIN_DUR * OUTPUT_SR * material_dur;
+        let dur_samp = GRAIN_DUR * OUTPUT_SR;
         if dur_samp < 1.0 {
             return;
         }
@@ -1524,10 +1793,17 @@ fn place(pos: f32, band: u8, depth: u32) {
         let pan = (rng01() * 2.0 - 1.0) * WIDTH; // paneo aleatorio según el ancho
         let panl = sqrtf((1.0 - pan) * 0.5); // equal-power
         let panr = sqrtf((1.0 + pan) * 0.5);
+        let maxp = SAMPLE_LEN.saturating_sub(2) as f32;
+        let readable_span = if step.is_finite() { (dur_samp - 1.0).max(0.0) * step.max(0.0) } else { maxp };
+        let start = clampf(pos, 0.0, (maxp - readable_span).max(0.0));
         let slot = alloc_voice();
+        if slot == MAX_VOICES { return; }
         VOICES[slot] = Voice {
             active: true,
-            pos,
+            id: NEXT_RAY_ID,
+            mix_gain: 0.0,
+            mix_target: 0.0,
+            pos: start,
             age: 0.0,
             inv_dur: 1.0 / dur_samp,
             gain: GAIN,
@@ -1539,7 +1815,8 @@ fn place(pos: f32, band: u8, depth: u32) {
             panl,
             panr,
         };
-        log_push(pos / SOURCE_SR, band, ratio);
+        NEXT_RAY_ID = NEXT_RAY_ID.wrapping_add(1).max(1);
+        log_push(start / SOURCE_SR, band, ratio);
         SPAWN_COUNT = SPAWN_COUNT.wrapping_add(1);
     }
 }
@@ -1601,6 +1878,41 @@ fn spawn() {
     }
 }
 
+// Mantiene la simulacion en N candidatos con independencia de las voces de
+// audio y del grain rate. Los candidatos que terminan se regeneran; el Top-36
+// es la unica frontera que alcanza el mezclador granular.
+fn fill_ray_population(frames: usize) {
+    unsafe {
+        if SAMPLE_LEN < 2 || DIRECT_ON == 1 || GRAIN_RATE <= 0.0 { return; }
+        if !CLOUD {
+            // Carry fractional births between quanta, never queue excess work.
+            SPAWN_ACC += frames as f64 * GRAIN_RATE as f64;
+            let count = (SPAWN_ACC / OUTPUT_SR as f64) as usize;
+            SPAWN_ACC -= count as f64 * OUTPUT_SR as f64;
+            for _ in 0..count.min(RAY_POPULATION.saturating_sub(NACTIVE)) { spawn(); }
+            return;
+        }
+        let initial_fill = NACTIVE == 0;
+        let mut born = 0usize;
+        while NACTIVE < RAY_POPULATION {
+            let before = NACTIVE;
+            spawn();
+            if NACTIVE == before { break; }
+            if initial_fill {
+                // Distribuir las fases evita que 2.000 Hann nazcan y mueran a
+                // la vez. Es el equivalente a arrancar un campo estacionario,
+                // no una ráfaga sincronizada.
+                let i = ACTIVE[NACTIVE - 1] as usize;
+                let dur_samples = 1.0 / VOICES[i].inv_dur.max(0.000_001);
+                let phase = (born as f32 + 0.5) / RAY_POPULATION as f32;
+                VOICES[i].age = phase * dur_samples;
+                VOICES[i].pos += VOICES[i].step * VOICES[i].age;
+                born += 1;
+            }
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn process(frames: usize) {
     unsafe {
@@ -1615,6 +1927,13 @@ pub extern "C" fn process(frames: usize) {
         };
         // La constelación de focos avanza una vez por bloque (deriva lenta).
         update_foci(n as f32 / OUTPUT_SR);
+        fill_ray_population(n);
+        RAY_UPDATE_ACC += n as f32;
+        let update_frames = (OUTPUT_SR / RAY_UPDATE_HZ).max(1.0);
+        if TOP_COUNT == 0 || RAY_UPDATE_ACC >= update_frames {
+            select_top36();
+            if RAY_UPDATE_ACC >= update_frames { RAY_UPDATE_ACC -= update_frames; }
+        }
         for f in 0..n {
             MOD_PHASE += MOD_RATE / OUTPUT_SR;
             if MOD_PHASE >= 1.0 { MOD_PHASE -= 1.0; }
@@ -1631,7 +1950,7 @@ pub extern "C" fn process(frames: usize) {
                 let (ol, or) = resonator(pl, pr);
                 let driven_l = ol + (soft(ol * (1.0 + DRIVE * 7.0)) - ol) * DRIVE;
                 let driven_r = or + (soft(or * (1.0 + DRIVE * 7.0)) - or) * DRIVE;
-                let (rl, rr) = REVERB.process(driven_l, driven_r);
+                let (rl, rr) = (driven_l, driven_r);
                 let (yl, yr) = DC.process(rl, rr);
                 OUTL[f] = soft(yl);
                 OUTR[f] = soft(yr);
@@ -1643,41 +1962,27 @@ pub extern "C" fn process(frames: usize) {
                 continue;
             }
             let mod_density = if MOD_TARGET == 0 { 1.0 + modulation_value() } else { 1.0 };
-            let rate_per_sample = GRAIN_RATE * mod_density.max(0.0) / OUTPUT_SR;
-            SPAWN_ACC += rate_per_sample;
-            while SPAWN_ACC >= 1.0 {
-                spawn();
-                SPAWN_ACC -= 1.0;
-            }
             let mut accl = 0.0f32;
             let mut accr = 0.0f32;
             let mut k = 0usize;
-            while k < NACTIVE {
-                let i = ACTIVE[k] as usize;
+            while k < MIX_COUNT {
+                let i = MIX_INDEX[k] as usize;
+                if !VOICES[i].active { k += 1; continue; }
                 let ph = VOICES[i].age * VOICES[i].inv_dur;
-                if ph >= 1.0 {
-                    let dep = VOICES[i].depth;
-                    let bnd = VOICES[i].band;
-                    let endpos = VOICES[i].pos;
-                    VOICES[i].active = false;
-                    // swap-remove de la lista activa + devolver el slot al pool
-                    NACTIVE -= 1;
-                    ACTIVE[k] = ACTIVE[NACTIVE];
-                    FREE[NFREE] = i as u16;
-                    NFREE += 1;
-                    if dep > 0 && rng01() < REFL {
-                        let jitter = (rng01() - 0.5) * 0.1 * SOURCE_SR;
-                        let cpos = clampf(endpos + jitter, 0.0, maxp);
-                        place(cpos, bnd, dep - 1);
+                if ph < 1.0 {
+                    let fade_step = 1.0 / (CROSSFADE_S * OUTPUT_SR).max(1.0);
+                    if VOICES[i].mix_gain < VOICES[i].mix_target {
+                        VOICES[i].mix_gain = (VOICES[i].mix_gain + fade_step).min(VOICES[i].mix_target);
+                    } else if VOICES[i].mix_gain > VOICES[i].mix_target {
+                        VOICES[i].mix_gain = (VOICES[i].mix_gain - fade_step).max(VOICES[i].mix_target);
                     }
-                    continue; // ACTIVE[k] ahora es otra voz: no avanzar k
+                    let raw = core_sample_at(&SAMPLE[..SAMPLE_LEN], VOICES[i].pos);
+                    let s = material_sample(i, band_filter(i, raw)) * core_win_at(&WINDOW, ph) * VOICES[i].gain * VOICES[i].mix_gain * TOP_MIX_COMP;
+                    accl += s * VOICES[i].panl;
+                    accr += s * VOICES[i].panr;
+                    VOICES[i].pos += VOICES[i].step;
+                    VOICES[i].age += mod_density.max(0.05);
                 }
-                let raw = core_sample_at(&SAMPLE[..SAMPLE_LEN], VOICES[i].pos);
-                let s = material_sample(i, band_filter(i, raw)) * core_win_at(&WINDOW, ph) * VOICES[i].gain;
-                accl += s * VOICES[i].panl;
-                accr += s * VOICES[i].panr;
-                VOICES[i].pos += VOICES[i].step;
-                VOICES[i].age += 1.0;
                 k += 1;
             }
             let (fl, fr) = FILTER.process(accl * MASTER, accr * MASTER);
@@ -1687,11 +1992,58 @@ pub extern "C" fn process(frames: usize) {
             let (ol, or) = resonator(pl, pr);
             let driven_l = ol + (soft(ol * (1.0 + DRIVE * 7.0)) - ol) * DRIVE;
             let driven_r = or + (soft(or * (1.0 + DRIVE * 7.0)) - or) * DRIVE;
-            let (rl, rr) = REVERB.process(driven_l, driven_r);
+            let (rl, rr) = (driven_l, driven_r);
             let (yl, yr) = DC.process(rl, rr);
             OUTL[f] = soft(yl);
             OUTR[f] = soft(yr);
         }
+
+        if DIRECT_ON == 0 {
+            // Los candidatos no audibles avanzan una vez por bloque: O(N).
+            // Sólo el Top-36 ha recorrido el DSP muestra a muestra arriba.
+            let density_step = if MOD_TARGET == 0 { (1.0 + modulation_value()).max(0.05) } else { 1.0 };
+            let mut k = 0usize;
+            while k < NACTIVE {
+                let i = ACTIVE[k] as usize;
+                if VOICES[i].mix_gain <= 0.0 && VOICES[i].mix_target <= 0.0 {
+                    VOICES[i].pos += VOICES[i].step * n as f32;
+                    VOICES[i].age += density_step * n as f32;
+                }
+                if VOICES[i].age * VOICES[i].inv_dur >= 1.0 {
+                    let dep = VOICES[i].depth;
+                    let bnd = VOICES[i].band;
+                    let endpos = VOICES[i].pos;
+                    VOICES[i].active = false;
+                    TOP_MASK[i] = false;
+                    VOICES[i].mix_gain = 0.0;
+                    VOICES[i].mix_target = 0.0;
+                    NACTIVE -= 1;
+                    ACTIVE[k] = ACTIVE[NACTIVE];
+                    FREE[NFREE] = i as u16;
+                    NFREE += 1;
+                    if dep > 0 && rng01() < REFL {
+                        let jitter = (rng01() - 0.5) * 0.1 * SOURCE_SR;
+                        let cpos = clampf(endpos + jitter, 0.0, maxp);
+                        place(cpos, bnd, dep - 1);
+                    }
+                    continue;
+                }
+                k += 1;
+            }
+            let mut m = 0usize;
+            while m < MIX_COUNT {
+                let i = MIX_INDEX[m] as usize;
+                if !VOICES[i].active || (VOICES[i].mix_gain <= 0.0 && VOICES[i].mix_target <= 0.0) {
+                    MIX_COUNT -= 1;
+                    MIX_INDEX[m] = MIX_INDEX[MIX_COUNT];
+                    continue;
+                }
+                m += 1;
+            }
+        }
+
+        // La telemetría al terminar el bloque siempre observa la población N.
+        if CLOUD { fill_ray_population(0); }
 
         // Envolvente (para el medidor) + autoevolución recursiva.
         let mut s = 0.0f32;
@@ -1703,7 +2055,9 @@ pub extern "C" fn process(frames: usize) {
         let blk = s / (n as f32);
         ENV = ENV * 0.9 + blk * 0.1;
         let coeff = if blk > MOD_ENV { 1.0 / (MOD_ATTACK * OUTPUT_SR).max(1.0) } else { 1.0 / (MOD_RELEASE * OUTPUT_SR).max(1.0) };
-        MOD_ENV += (blk - MOD_ENV) * coeff * (n as f32);
+        // Compose the stable per-sample follower over n frames.
+        let mix = 1.0 - powf_i(1.0 - coeff.min(1.0), n as u32);
+        MOD_ENV = clampf(MOD_ENV + (blk - MOD_ENV) * mix, 0.0, 1.0);
         if FEEDBACK > 0.0 {
             // Barrido más lento y menos dependiente del nivel → evoluciona en vez de saltar.
             let step = FEEDBACK * (0.0004 + ENV * 0.0018);
@@ -1718,4 +2072,10 @@ pub extern "C" fn process(frames: usize) {
             }
         }
     }
+}
+
+// Check the actual sampler at CDF boundaries without a second JS implementation.
+#[no_mangle]
+pub extern "C" fn lab_quantile(u: f64, a: i32) -> i32 {
+    lab_offset(u, lab_clamp_a(a)) as i32
 }

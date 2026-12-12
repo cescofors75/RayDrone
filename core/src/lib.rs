@@ -1,34 +1,40 @@
-// RayDrone — shared DSP kernel.
-//
-// The numeric primitives that were duplicated *verbatim* between the WASM engine
-// (`wasm/raydrone.rs`) and the VST engine (`vst/src/engine.rs`) live here, in one
-// place, so a fix or improvement lands in both at once.
-//
-// `#![no_std]` and dependency-free **on purpose**: the WASM engine is built with
-// raw `rustc` (no Cargo, no crates.io) and has no allocator, so anything shared
-// must avoid `std`, `alloc` and external crates. The VST (a `std` crate) consumes
-// this just fine — a `std` crate can depend on a `no_std` one.
-//
-// Deliberately NOT shared yet (they would change one side's output):
-//   - `tri_inv` / `sqrtf`: the WASM build approximates the square root with a
-//     no_std Newton iteration, while the VST uses the hardware `f32::sqrt`. Their
-//     results differ at ~1e-6, so unifying them would alter the render. Each side
-//     keeps its own until we decide on a single sqrt backend.
-//   - The Freeverb-lite reverb: identical algorithm, but different storage
-//     (fixed arrays in WASM vs. `Vec` in the VST). A follow-up can share it once
-//     the buffers are reconciled.
-
-// `no_std` for real builds (WASM has no allocator/std); the test harness needs
-// std, so only drop it when not testing.
+//! RayDrone DSP. The native output stage and the browser profile preserve
+//! their established sound. Both use the same B selector and music catalogue.
 #![cfg_attr(not(test), no_std)]
 
 pub mod filter;
+pub mod selector;
+pub mod browser;
+
+/// Avoid poisoning recursive effects with invalid or extreme source values.
+/// Leave the normal floating point headroom of the host intact.
+#[inline]
+pub fn clean_audio(x: f32) -> f32 {
+    if x.is_finite() { x.clamp(-32.0, 32.0) } else { 0.0 }
+}
 pub mod music;
+
+/// 2^x for the bounded octave modulation range, without a libm dependency.
+pub fn exp2f(x: f32) -> f32 {
+    let x = clampf(x, -24.0, 24.0);
+    let mut integer = x as i32;
+    if x < integer as f32 {
+        integer -= 1;
+    }
+    let y = (x - integer as f32) * core::f32::consts::LN_2;
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for n in 1..=8 {
+        term *= y / n as f32;
+        sum += term;
+    }
+    sum * f32::from_bits(((integer + 127) as u32) << 23)
+}
 
 /// Clamp `x` into `[a, b]`.
 #[inline]
 pub fn clampf(x: f32, a: f32, b: f32) -> f32 {
-    if x < a {
+    if !x.is_finite() || x < a {
         a
     } else if x > b {
         b
@@ -40,6 +46,7 @@ pub fn clampf(x: f32, a: f32, b: f32) -> f32 {
 /// Cubic soft-clip (gentle saturation). Limits to ±2/3 outside [-1, 1].
 #[inline]
 pub fn soft(x: f32) -> f32 {
+    if !x.is_finite() { return 0.0; }
     if x > 1.0 {
         0.666_666_7
     } else if x < -1.0 {

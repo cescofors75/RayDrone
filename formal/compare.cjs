@@ -10,7 +10,7 @@ function render(path, mode) {
   e.set_output_sample_rate(48000);
   const w = view(e.window_ptr(),e.window_capacity());
   for (let i=0; i<w.length; i++) w[i] = 0.5*(1-Math.cos(2*Math.PI*i/(w.length-1)));
-  e.set_params(0.75,0.04,100,80,0.3,0.5);
+  (e.set_cloud || e.set_params)(0.75,0.04,100,80,0.3,0.5);
   e.set_mode(mode);
   e.set_fx(0.1,3,0.5,0.1);
   e.seed(123456);

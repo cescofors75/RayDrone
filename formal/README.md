@@ -41,8 +41,8 @@ bash wasm/build.sh
 node formal/check.cjs
 ```
 
-Las pruebas ejecutan las funciones de ambas páginas, el módulo WASM y el
-Worker. Incluyen impulsos, extremos de la CDF, repetición con semilla fija
+Las pruebas compilan los scripts de ambas páginas y ejecutan el estimador
+clásico de JavaScript, el módulo WASM y el Worker. Incluyen impulsos, extremos de la CDF, repetición con semilla fija
 y comparación del RMS agrupado. Para probar solo las páginas se puede pasar
 `--js-only`. Para comparar el audio en vivo con otro binario compilado con
 la misma versión y opciones de Rust, ejecutar

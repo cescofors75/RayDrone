@@ -1172,7 +1172,7 @@
         token: null,
         runSeq: 0,
         all() { try { return JSON.parse(localStorage.getItem(LB_KEY)) || []; } catch (_) { return []; } },
-        save(a) { try { localStorage.setItem(LB_KEY, JSON.stringify(a.slice(0, 100))); } catch (_) {} },
+        save(a) { try { localStorage.setItem(LB_KEY, JSON.stringify(a)); } catch (_) {} },
         async startRun() {
             const seq = ++this.runSeq;
             this.token = null;
@@ -1191,8 +1191,11 @@
             const entry = { n: nick, s: score, l: level, d: Date.now() };
             a.push(entry);
             a.sort((x, y) => y.s - x.s);
-            this.save(a);
-            return { pos: a.findIndex((e) => e.d === entry.d && e.s === score) + 1, total: a.length };
+            const kept = a.slice(0, 100);
+            this.save(kept);
+            const rows = mergeSeed(kept);
+            const pos = kept.includes(entry) ? rows.findIndex(e => e.n === nick && e.s === score) + 1 : null;
+            return { pos, total: rows.length };
         },
         async submit(nick, score, level) {
             const localRes = this.submitLocal(nick, score, level); // siempre, es la copia offline
@@ -1203,7 +1206,7 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ nick, score, level, token }),
             });
-            if (remote && typeof remote.pos === 'number') { this.global = true; return remote; }
+            if (remote && (remote.pos === null || typeof remote.pos === 'number')) { this.global = true; return remote; }
             this.global = false;
             return localRes;
         },
@@ -1432,7 +1435,7 @@
     async function submitScore(nick) {
         $('lb-position').textContent = 'Enviando puntuación…';
         const { pos, total } = await lb.submit(nick, Math.round(st.score), st.level);
-        $('lb-position').textContent = `${nick}: puesto #${pos} de ${total}`;
+        $('lb-position').textContent = pos == null ? `${nick}: fuera de tabla` : `${nick}: puesto #${pos} de ${total}`;
         renderBoard($('lb-list'), nick);
     }
     $('nick-save').addEventListener('click', () => {
