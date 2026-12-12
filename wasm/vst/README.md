@@ -195,8 +195,8 @@ builds all three automatically.
 **To publish a shareable release (recommended):**
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 GitHub then builds Windows, macOS (universal Intel+ARM) and Linux and attaches
@@ -231,4 +231,4 @@ You can also grab builds **without** cutting a release: go to the repo's
 
 ## License
 
-MIT — same as the parent project.
+Original source under MIT. The combined VST3 and CLAP build includes GPL-3.0-or-later code. See [distribution notes](THIRD_PARTY.md), [COPYING](COPYING) and the build-specific SOURCE.txt and SHA256SUMS in each package.

@@ -1,9 +1,12 @@
 # RayDrone
 
-![license](https://img.shields.io/badge/license-MIT-ff355e)
-![engine](https://img.shields.io/badge/engine-Rust%20%2B%20WebAssembly-ff355e)
-![web audio](https://img.shields.io/badge/Web%20Audio-AudioWorklet-ff355e)
-![dependencies](https://img.shields.io/badge/dependencies-zero-ff355e)
+[Grainray](https://wasm-neon.vercel.app/) · [Build and test](wasm/README.md) · [VST3 and CLAP](wasm/vst/README.md) · [Math and numerical checks](formal/README.md)
+
+RayDrone is the source repository for the plugin and Grainray. The two
+renderers share the B selector, music tables and DSP primitives in `core/`.
+Browser-specific interpolation, random stream and gain preserve the published
+web sound. The [deployment repository](https://github.com/cescofors75/wasm)
+is generated with [the web exporter](tools/export_web.py).
 
 > **A new methodology for audio rendering: applying the stochastic ray tracing paradigm to the time domain of an audio buffer.**
 
@@ -30,12 +33,9 @@ exactly as a rendered image emerges from the convergence of light rays.
 | **VST** (plugin) | [`wasm/vst/`](wasm/vst/) → [`wasm/vst/README.md`](wasm/vst/README.md) | **Rust + nih-plug (VST3 / CLAP)** | 🎛️ **Plays in your DAW** — ambient effect (live input + dry/wet) **or** instrument (built-in scenes / WAV), playable by **MIDI / on-screen piano / computer keys**, both recursions (autoevolution + recursive ray bounces), live ray visualizer |
 | **Classic** (legacy) | [`rta.html`](rta.html) | Vanilla JS + Web Audio API | 🧊 **Frozen** — kept as a no-build demo; no new features |
 
-Both web builds implement the same idea, and **most development happens in the WASM
-version**: it mixes **every sample** in a tight loop on the audio thread, which removes
-the JS engine's limits by design (no voice cap, no `setTimeout` jitter, no pulsing). The
-**VST** brings the engine into any DAW as a VST3/CLAP plugin (see
-[`wasm/vst/README.md`](wasm/vst/README.md)). The Classic build remains useful as a zero-toolchain
-demo (open the file, it runs).
+The studio simulates 2,000 candidates by default and selects 36 voices,
+with short crossfades. The Classic page remains a standalone JS demo.
+
 See **[wasm/README.md](wasm/README.md)** for how to build and run the current version.
 
 ---
@@ -198,7 +198,7 @@ WebAssembly**, running inside an **AudioWorklet** — mixing every sample in a t
 This is the architecture where WASM genuinely helps, and it fixes the JS engine's pain
 points by design:
 
-- **No voice cap / no starvation pulsing**, **sample-accurate timing** (no `setTimeout`),
+- **Top 36**, **AudioWorklet timing**,
   a **continuous grain cloud**, and an integrated **soft-clip**.
 - Sampling: **Random / Stratified / Quasi-MC**.
 - **Chromatic aberration** (per-band aperture + one-pole filter), **Russian-roulette
@@ -239,7 +239,7 @@ points by design:
 
 ## License
 
-MIT — free to use, adapt and build upon. Credit appreciated.
+Original source under MIT. [Plugin distribution and dependencies](wasm/vst/THIRD_PARTY.md).
 
 ---
 ---
@@ -387,7 +387,7 @@ La pàgina [`wasm/`](wasm/) reimplementa el motor en **Rust compilat a WebAssemb
 d'un **AudioWorklet**, mesclant cada mostra. Soluciona per disseny els problemes de la versió
 JS i afegeix:
 
-- **Sense tope de veus ni pulsos**, **timing perfecte**, núvol continu i soft-clip integrat.
+- **Selecció de 36 veus**, processament per blocs, núvol continu i soft-clip integrat.
 - Mostreig **Random / Stratified / Quasi-MC**, **aberració cromàtica**, **rebots (Russian
   roulette)** i **autoevolució recursiva**.
 - **Estèreo (Width)** amb paneo equal-power, **octava / shimmer** i **pitch ±12 semitons**.
@@ -418,7 +418,7 @@ Fred Again (textures vocals) · Hans Zimmer (drones orquestrals) · Curtis Roads
 
 ## Llicència
 
-MIT — lliure d'usar, adaptar i construir-hi a sobre. S'agraeix el crèdit.
+Codi propi sota MIT. [Distribució del connector](wasm/vst/THIRD_PARTY.md).
 
 ---
 ---
@@ -447,8 +447,7 @@ apertura, foco) y una base matemática **medible**.
 | **Clásica** (legacy) | [`rta.html`](rta.html) | JavaScript vanilla + Web Audio | 🧊 **Congelada** — demo sin compilación, sin funciones nuevas |
 
 Ambas implementan la misma idea. La versión **Rust/WebAssembly** mezcla **cada muestra** en
-un bucle en el hilo de audio, lo que elimina por diseño los límites de la versión JS (sin
-tope de voces, sin jitter, sin pulsos) y añade **estéreo** y **octava/shimmer**. Cómo
+un bucle en el hilo de audio y añade **estéreo** y **octava/shimmer**. Cómo
 compilarla y usarla: **[wasm/README.md](wasm/README.md)**.
 
 ---
@@ -572,7 +571,7 @@ La página [`wasm/`](wasm/) reimplementa el motor en **Rust compilado a WebAssem
 de un **AudioWorklet**, mezclando cada muestra en un bucle. Soluciona por diseño los
 problemas de la versión JS y añade:
 
-- **Sin tope de voces ni pulsos por inanición**, **timing perfecto** (sin `setTimeout`),
+- **Selección de 36 voces**, procesamiento por bloques,
   nube continua y **soft-clip** integrado.
 - Muestreo **Random / Stratified / Quasi-MC**, **aberración cromática** (apertura por banda
   + filtro), **rebotes (Russian roulette)** y **autoevolución recursiva** (la envolvente de
@@ -611,4 +610,4 @@ Fred Again (texturas vocales) · Hans Zimmer (drones orquestales) · Curtis Road
 
 ## Licencia
 
-MIT — libre de usar, adaptar y construir sobre ello. Se agradece el crédito.
+Código propio bajo MIT. [Distribución del plugin](wasm/vst/THIRD_PARTY.md).

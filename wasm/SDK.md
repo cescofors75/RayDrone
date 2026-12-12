@@ -29,6 +29,18 @@ RayDroneSDK.registerScene('camara-de-cristal', {
 RayDroneSDK.applyScene(node.port, 'camara-de-cristal');
 ```
 
+## Densidad y compatibilidad
+
+Desde 0.3.0, las escenas del SDK y `set_params` interpretan `grainRate` como
+altas de granos por segundo. El motor acumula las fracciones entre bloques.
+Cero detiene las altas, las voces en curso terminan y la población disponible
+limita las altas. Los rebotes se cuentan por separado en la simulación.
+
+Para reproducir el perfil B de Grainray con población constante, envía
+`{type: "params", cloud: true, ...params}` directamente al puerto. En este modo
+`grainRate` solo activa o detiene la reposición. El equivalente WASM es
+`set_cloud(focus, aperture, grainMs, active, gain, master)`.
+
 ## Materiales integrados
 
 | Constante | Comportamiento |

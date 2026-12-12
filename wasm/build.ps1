@@ -32,8 +32,10 @@ function Resolve-CommandPath {
 
 $rustupPath = Resolve-CommandPath -PrimaryPath (Join-Path $env:USERPROFILE '.cargo/bin/rustup.exe') -CommandName 'rustup.exe'
 $rustcPath = Resolve-CommandPath -PrimaryPath (Join-Path $env:USERPROFILE '.cargo/bin/rustc.exe') -CommandName 'rustc.exe'
-$coreTemp = 'libraydrone_core.tmp.rlib'
-$wasmTemp = 'raydrone.tmp.wasm'
+$null = New-Item -ItemType Directory -Force '.build'
+$coreTemp = '.build/libraydrone_core.tmp.rlib'
+$coreSource = Join-Path $scriptDir '..\core\src\lib.rs'
+$wasmTemp = '.build/raydrone.tmp.wasm'
 
 Remove-Item $coreTemp, $wasmTemp -Force -ErrorAction SilentlyContinue
 
@@ -41,8 +43,31 @@ if (-not $rustcPath) {
     throw 'rustc no encontrado. Instala Rustup primero.'
 }
 
+if (-not (Test-Path $coreSource)) {
+    throw "No se encontro $coreSource. Restaura el crate core."
+}
+
 if ($rustupPath) {
-    & $rustupPath target add wasm32-unknown-unknown 2>$null
+    $wasmTarget = 'wasm32-unknown-unknown'
+    $installedTargets = @(& $rustupPath target list --installed 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        throw "rustup target list fallo con codigo $LASTEXITCODE"
+    }
+
+    if ($installedTargets -notcontains $wasmTarget) {
+        $previousErrorActionPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $rustupPath target add $wasmTarget 2>$null
+            $targetAddExitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousErrorActionPreference
+        }
+
+        if ($targetAddExitCode -ne 0) {
+            throw "rustup target add $wasmTarget fallo con codigo $targetAddExitCode"
+        }
+    }
 }
 
 try {
@@ -50,7 +75,7 @@ try {
         --target wasm32-unknown-unknown `
         -O -C panic=abort -C lto=fat `
         --crate-name raydrone_core --crate-type=lib `
-        ..\core\src\lib.rs -o $coreTemp
+        $coreSource -o $coreTemp
     if ($LASTEXITCODE -ne 0) { throw "rustc core fallo con codigo $LASTEXITCODE" }
 
     & $rustcPath --edition 2021 `
@@ -61,7 +86,7 @@ try {
         raydrone.rs -o $wasmTemp
     if ($LASTEXITCODE -ne 0) { throw "rustc wasm fallo con codigo $LASTEXITCODE" }
 
-    Move-Item -Force $coreTemp libraydrone_core.rlib
+    Move-Item -Force $coreTemp .build/libraydrone_core.rlib
     Move-Item -Force $wasmTemp raydrone.wasm
 } finally {
     Remove-Item $coreTemp, $wasmTemp -Force -ErrorAction SilentlyContinue

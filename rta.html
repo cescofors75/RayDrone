@@ -1714,6 +1714,11 @@
         const reader = new FileReader();
         reader.onload = function(evt) {
             audioCtx.decodeAudioData(evt.target.result, function(buffer) {
+                stopLabAudio();
+                labClips = labCurves = null;
+                [labTargetBtn, labNoisyBtn, labCleanBtn, labStopBtn].forEach(b => b.disabled = true);
+                labReadout.textContent = '';
+                drawLabPlot();
                 audioBuffer = buffer;
                 playBtn.disabled = false;
                 recordBtn.disabled = false;
@@ -2377,7 +2382,19 @@
 
     let labHann = null;
     let labCurves = null;
-    let labTarget = null;
+    // Una sola ganancia conserva la proporción entre las tres señales.
+    function prepareLabAudio(target, noisy, clean) {
+        let peak = 0;
+        for (const clip of [target, noisy, clean]) {
+            if (!clip || clip.length !== target.length) return null;
+            for (const x of clip) peak = Math.max(peak, Math.abs(x));
+            if (!Number.isFinite(peak) || peak <= 1e-8) return null;
+        }
+        const gain = Math.min(8, 0.7 / peak);
+        const scale = x => x * gain;
+        return { target: target.map(scale), noisy: noisy.map(scale), clean: clean.map(scale) };
+    }
+    let labClips = null;
     let labAudioSource = null;
     let samplingSel = null;
 
@@ -2526,7 +2543,7 @@
             const x = Math.log10(Ns[i]), y = Math.log10(ys[i]);
             n++; sx += x; sy += y; sxx += x * x; sxy += x * y;
         }
-        if (n < 2) return NaN;
+        if (n < 2) return null;
         return (n * sxy - sx * sy) / (n * sxx - sx * sx);
     }
 
@@ -2535,6 +2552,7 @@
             statusText.innerText = 'Carga un audio antes de correr el test de convergencia.';
             return;
         }
+        stopLabAudio();
         labRunBtn.disabled = true;
         statusText.innerText = 'Calculando convergencia…';
 
@@ -2557,13 +2575,15 @@
                 });
             }
 
-            labTarget = target;
+            labClips = prepareLabAudio(target,
+                labEstimate(f0, A, 4, 'random', null), labEstimate(f0, A, 256, 'random', null));
             labCurves = { Ns: LAB_NS, ...curves, f0, A };
             drawLabPlot();
             updateLabReadout();
 
             labRunBtn.disabled = false;
-            [labTargetBtn, labNoisyBtn, labCleanBtn, labStopBtn].forEach(b => b.disabled = false);
+            [labTargetBtn, labNoisyBtn, labCleanBtn, labStopBtn].forEach(b => b.disabled = !labClips);
+            if (!labClips) labReadout.append(" · Sin referencia audible");
             statusText.innerText = `Test de convergencia listo · apertura lab = ${(A / audioBuffer.sampleRate * 1000).toFixed(0)} ms`;
         }, 20);
     }
@@ -2576,9 +2596,9 @@
         const fmt = (v) => v.toExponential(2);
         labReadout.innerHTML =
             `<strong>Exponente:</strong> ` +
-            `<span style="color:#ff6b6b">random ${slopeR.toFixed(3)}</span> ` +
+            `<span style="color:#ff6b6b">random ${slopeR?.toFixed(3) ?? 'n/d'}</span> ` +
             `<span style="color:#8a99ad">(ideal −0.500)</span> · ` +
-            `<span style="color:#7aa2ff">qmc ${slopeQ.toFixed(3)}</span> ` +
+            `<span style="color:#7aa2ff">qmc ${slopeQ?.toFixed(3) ?? 'n/d'}</span> ` +
             `<span style="color:#8a99ad">(medido)</span><br>` +
             `Error RMS @N=${labCurves.Ns[last]} — ` +
             `<span style="color:#ff6b6b">random ${fmt(labCurves.random[last])}</span> · ` +
@@ -2701,25 +2721,13 @@
     }
 
     function playLabGrain(kind) {
-        if (!labTarget || !audioBuffer || !labCurves) return;
+        if (!labClips?.[kind] || !audioBuffer || !labCurves) return;
         if (audioCtx.state === 'suspended') audioCtx.resume();
         stopLabAudio();
 
-        const f0 = labCurves.f0, A = labCurves.A;
-        let grain;
-        if (kind === 'target') grain = labTarget;
-        else if (kind === 'noisy') grain = labEstimate(f0, A, 4, 'random', null);
-        else grain = labEstimate(f0, A, 256, 'random', null);
-
-        // Normalizar TODO por el pico del target → el A/B compara ruido, no volumen
-        let peak = 1e-6;
-        for (let n = 0; n < labTarget.length; n++) peak = Math.max(peak, Math.abs(labTarget[n]));
-        const norm = 0.7 / peak;
-
+        const grain = labClips[kind];
         const buf = audioCtx.createBuffer(1, grain.length, audioBuffer.sampleRate);
-        const ch = buf.getChannelData(0);
-        for (let n = 0; n < grain.length; n++) ch[n] = grain[n] * norm;
-
+        buf.getChannelData(0).set(grain);
         const s = audioCtx.createBufferSource();
         s.buffer = buf; s.loop = true;
         s.connect(mainGainNode);

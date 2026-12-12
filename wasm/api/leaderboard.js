@@ -41,6 +41,13 @@ function mergeSeed(list) {
     return out;
 }
 
+const readRanking = ['ZREVRANGE', KEY, 0, MAX_KEEP - 1];
+function ranking(entries) {
+    return mergeSeed(entries.map(m => {
+        try { return JSON.parse(m); } catch { return null; }
+    }).filter(e => e && typeof e.n === 'string' && Number.isFinite(e.s)));
+}
+
 function b64url(s) {
     return Buffer.from(s).toString('base64url');
 }
@@ -156,6 +163,9 @@ async function redisPipeline(commands) {
     });
     if (!res.ok) throw new Error(`Upstash respondio ${res.status}`);
     const data = await res.json();
+    if (!Array.isArray(data) || data.length !== commands.length || data.some(r => r.error)) {
+        throw new Error('Redis pipeline failed');
+    }
     return data.map((r) => r.result);
 }
 
@@ -199,11 +209,8 @@ module.exports = async (req, res) => {
                 res.status(200).json({ token, issuedAt, ttlMs: TOKEN_TTL_MS });
                 return;
             }
-            // Se piden más de las que se devuelven porque al fusionar los records
-            // "leyenda" y deduplicar podría recortarse el top real.
-            const [entries] = await redisPipeline([['ZREVRANGE', KEY, 0, TOP_N + SEED.length]]);
-            const real = (entries || []).map((m) => { try { return JSON.parse(m); } catch (_) { return null; } }).filter(Boolean);
-            const top = mergeSeed(real).slice(0, TOP_N);
+            const [entries] = await redisPipeline([readRanking]);
+            const top = ranking(entries).slice(0, TOP_N);
             res.status(200).json({ top });
             return;
         }
@@ -220,19 +227,20 @@ module.exports = async (req, res) => {
             if (!token) { res.status(403).json({ error: 'token de partida invalido' }); return; }
             if (!plausibleScore(score, level, token.i)) { res.status(400).json({ error: 'score fuera de rango para la partida' }); return; }
             const tokenKey = `${TOKEN_KEY}:${token.n}`;
-            const [seen] = await redisPipeline([['GET', tokenKey]]);
+            const [seen] = await redisPipeline([['GETDEL', tokenKey]]);
             if (!seen) { res.status(409).json({ error: 'token de partida usado o caducado' }); return; }
             const nick = sanitizeNick(body.nick);
             const entry = { n: nick, s: score, l: level, d: Date.now() };
             const member = JSON.stringify(entry);
-            const [, , , rank, total] = await redisPipeline([
-                ['DEL', tokenKey],
+            const [, , entries] = await redisPipeline([
                 ['ZADD', KEY, score, member],
                 ['ZREMRANGEBYRANK', KEY, 0, -(MAX_KEEP + 1)], // conserva solo las MAX_KEEP mejores
-                ['ZREVRANK', KEY, member],
-                ['ZCARD', KEY],
+                readRanking,
             ]);
-            res.status(200).json({ pos: (rank ?? 0) + 1, total: total ?? 1 });
+            const rows = ranking(entries);
+            const index = rows.findIndex(e => e.n === nick && e.s === score);
+            const pos = entries.includes(member) && index >= 0 ? index + 1 : null;
+            res.status(200).json({ pos, total: rows.length });
             return;
         }
 

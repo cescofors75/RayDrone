@@ -31,6 +31,7 @@ class RayDroneProcessor extends AudioWorkletProcessor {
         this.cpuAcc = 0;
         this.cpuBlocks = 0;
         this.lastSpawn = 0;
+        this.spawnRateSmooth = 0;
         // Grabación de la salida del motor (export WAV); tope de seguridad 5 min.
         // Dos buffers reutilizables evitan slice()/arrays por quantum en el hilo de audio.
         this.recOn = false;
@@ -59,6 +60,14 @@ class RayDroneProcessor extends AudioWorkletProcessor {
         }
     }
 
+    resetTelemetry() {
+        this.lastW = this.ex.slog_w() >>> 0;
+        this.lastSpawn = this.ex.spawn_count() >>> 0;
+        this.spawnRateSmooth = 0;
+        this.blockCount = 0; this.cpuAcc = 0; this.cpuBlocks = 0;
+        this.rayOff.length = 0; this.rayBand.length = 0; this.rayRatio.length = 0;
+    }
+
     handleMsg(d) {
         const ex = this.ex;
         if (d.type === 'sample') {
@@ -66,6 +75,7 @@ class RayDroneProcessor extends AudioWorkletProcessor {
             const len = Math.min(d.data.length, cap);
             new Float32Array(this.mem.buffer, ex.sample_ptr(), len).set(d.data.subarray(0, len));
             ex.set_sample(len, d.sampleRate);
+            this.resetTelemetry();
             this.ready = true;
             // Avisar a la UI si el sample no cabe entero (truncado silencioso, no más)
             this.port.postMessage({ type: 'sampleinfo', used: len, total: d.data.length, truncated: d.data.length > cap });
@@ -86,9 +96,11 @@ class RayDroneProcessor extends AudioWorkletProcessor {
                 this.port.postMessage({ type: 'windowinfo', used: len, total: d.data.length, expected: cap });
             }
         } else if (d.type === 'params') {
-            ex.set_params(d.focus, d.aperture, d.grainMs, d.grainRate, d.gain, d.master);
+            const apply = d.cloud === true ? ex.set_cloud : ex.set_params;
+            apply(d.focus, d.aperture, d.grainMs, d.grainRate, d.gain, d.master);
         } else if (d.type === 'direct') {
             ex.set_direct(d.on >>> 0, d.offsetSec);
+            if (d.on >>> 0) this.resetTelemetry();
         } else if (d.type === 'mode') {
             ex.set_mode(d.value >>> 0);
         } else if (d.type === 'fx') {
@@ -130,6 +142,10 @@ class RayDroneProcessor extends AudioWorkletProcessor {
         } else if (d.type === 'ambient') {
             ex.set_ambient(d.on >>> 0, d.seeds >>> 0, d.depth >>> 0, d.spread, d.drift, d.rate);
             this.ambOn = (d.on >>> 0) === 1;
+        } else if (d.type === 'population') {
+            ex.set_ray_population(d.value >>> 0);
+        } else if (d.type === 'top36inertia') {
+            ex.set_top36_inertia(d.value);
         }
     }
 
@@ -198,7 +214,7 @@ class RayDroneProcessor extends AudioWorkletProcessor {
                 let count = (w - this.lastW) >>> 0;
                 if (count > cap) count = cap;
                 for (let k = 0; k < count; k++) {
-                    const idx = (this.lastW + k) % cap;
+                    const idx = ((w - count + k) >>> 0) % cap;
                     this.rayOff.push(off[idx]);
                     this.rayBand.push(bnd[idx]);
                     this.rayRatio.push(rat[idx]);
@@ -214,12 +230,29 @@ class RayDroneProcessor extends AudioWorkletProcessor {
                 const blockMs = frames / sampleRate * 1000;
                 const cpu = (this.now && this.cpuBlocks > 0) ? (this.cpuAcc / this.cpuBlocks) / blockMs * 100 : -1;
                 const voices = this.ex.active_voices();
+                const population = this.ex.ray_population();
+                const simulatedRays = this.ex.simulated_rays();
                 const sc = this.ex.spawn_count() >>> 0;
                 const spawnsDelta = (sc - this.lastSpawn) >>> 0;
                 this.lastSpawn = sc;
-                const spawnsPerSec = spawnsDelta / (blocks * frames / sampleRate);
+                const spawnRateInstant = spawnsDelta / (blocks * frames / sampleRate);
+                this.spawnRateSmooth += (spawnRateInstant - this.spawnRateSmooth) * 0.2;
+                const spawnsPerSec = this.spawnRateSmooth;
                 this.cpuAcc = 0; this.cpuBlocks = 0;
-                const perf = { cpu, voices, spawnsPerSec };
+                const perf = {
+                    cpu, voices, simulatedRays, population, spawnsPerSec,
+                    top36Retention: this.ex.top36_retention(),
+                    top36MeanRetention: this.ex.top36_mean_retention(),
+                    top36Entries: this.ex.top36_entries() >>> 0,
+                    top36Exits: this.ex.top36_exits() >>> 0,
+                    top36Transitions: this.ex.top36_transitions() >>> 0,
+                    top36Inertia: this.ex.top36_inertia(),
+                    top36PitchMean: this.ex.top36_pitch_mean(),
+                    top36PitchMedian: this.ex.top36_pitch_median(),
+                    top36AgeMeanS: this.ex.top36_age_mean_s(),
+                    top36EnergyMean: this.ex.top36_energy_mean(),
+                    top36EffectiveDurationMeanS: this.ex.top36_effective_duration_mean_s(),
+                };
 
                 // Constelación de focos (solo en ambient): posición + peso de cada foco vivo.
                 let foci = null;

@@ -87,7 +87,7 @@ function writeWav(path, L, R) {
 loadSource();
 ex.set_chord(0);          // unison (continuous)
 ex.set_mode(1);
-ex.set_params(0.9, 0.30, 150, 220, 0.30, 1.0);
+ex.set_cloud(0.9, 0.30, 150, 220, 0.30, 1.0);
 ex.set_space(0.0, 0.0);   // no width, no shimmer
 ex.set_reverb(0.0);       // dry
 ex.set_fx(0.0, 0, 0.5, 0.0);
@@ -99,7 +99,7 @@ const d1 = writeWav(join(here, '..', 'raydrone_before.wav'), before.L, before.R)
 loadSource();
 ex.set_chord(2);          // core::music CHORD_POWER (sub·root·fifth·octave·oct+fifth)
 ex.set_mode(2);           // stratified → every chord tone is covered evenly
-ex.set_params(0.9, 0.22, 160, 260, 0.30, 1.0);
+ex.set_cloud(0.9, 0.22, 160, 260, 0.30, 1.0);
 ex.set_space(0.75, 0.18); // stereo width + a touch of octave shimmer
 ex.set_reverb(0.42);      // lush tail
 ex.set_fx(0.12, 1, 0.45, 0.35); // gentle aberration + 1 bounce + slow autoevolution

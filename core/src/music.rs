@@ -26,25 +26,29 @@ pub const CHORD_MINOR_SCALE: u32 = 9;
 pub const CHORD_COUNT: u32 = 10;
 
 /// The just-intonation ratio table for a voicing. The slice is `'static`.
+// Stable catalog v1: IDs match the web UI and saved scenes.
+const UNISON: [f32; 1] = [1.0];
+const OCTAVES: [f32; 3] = [0.5, 1.0, 2.0];
+const POWER: [f32; 5] = [0.5, 1.0, 1.5, 2.0, 3.0];
+const MAJOR: [f32; 3] = [1.0, 1.25, 1.5];
+const MINOR: [f32; 3] = [1.0, 1.2, 1.5];
+const FIFTHS: [f32; 4] = [0.6666667, 1.0, 1.5, 2.25];
+const SUS2: [f32; 3] = [1.0, 1.125, 1.5];
+const PENTATONIC: [f32; 5] = [1.0, 1.125, 1.25, 1.5, 1.6666666];
+const MAJOR_SCALE: [f32; 7] = [1.0, 1.125, 1.25, 1.3333334, 1.5, 1.6666666, 1.875];
+const MINOR_SCALE: [f32; 7] = [1.0, 1.125, 1.2, 1.3333334, 1.5, 1.6, 1.8];
 pub fn chord_ratios(preset: u32) -> &'static [f32] {
     match preset {
-        CHORD_OCTAVES => &[0.5, 1.0, 2.0],
-        // The workhorse pad: sub-octave + root + fifth + octave + octave-fifth.
-        CHORD_POWER => &[0.5, 1.0, 1.5, 2.0, 3.0],
-        // Triads with the octave on top for body.
-        CHORD_MAJOR => &[1.0, 5.0 / 4.0, 3.0 / 2.0, 2.0],
-        CHORD_MINOR => &[1.0, 6.0 / 5.0, 3.0 / 2.0, 2.0],
-        CHORD_FIFTHS => &[1.0, 3.0 / 2.0, 9.0 / 4.0, 3.0],
-        CHORD_SUS2 => &[1.0, 9.0 / 8.0, 3.0 / 2.0, 2.0],
-        CHORD_PENTATONIC => &[1.0, 9.0 / 8.0, 5.0 / 4.0, 3.0 / 2.0, 5.0 / 3.0, 2.0],
-        CHORD_MAJOR_SCALE => {
-            &[1.0, 9.0 / 8.0, 5.0 / 4.0, 4.0 / 3.0, 3.0 / 2.0, 5.0 / 3.0, 15.0 / 8.0, 2.0]
-        }
-        CHORD_MINOR_SCALE => {
-            &[1.0, 9.0 / 8.0, 6.0 / 5.0, 4.0 / 3.0, 3.0 / 2.0, 8.0 / 5.0, 9.0 / 5.0, 2.0]
-        }
-        // CHORD_UNISON and anything unknown.
-        _ => &[1.0],
+        1 => &OCTAVES,
+        2 => &POWER,
+        3 => &MAJOR,
+        4 => &MINOR,
+        5 => &FIFTHS,
+        6 => &SUS2,
+        7 => &PENTATONIC,
+        8 => &MAJOR_SCALE,
+        9 => &MINOR_SCALE,
+        _ => &UNISON,
     }
 }
 

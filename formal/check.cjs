@@ -1,3 +1,17 @@
+function checkQuantiles(offset) {
+  for (const a of [...Array.from({length:64}, (_,i) => i+1), 960, 6600]) {
+    let count = 0;
+    for (let k = 1-a; k < a; k++) {
+      const size = a-Math.abs(k);
+      for (const rank of [count, count+size-1])
+        assert.equal(offset((rank+0.5)/(a*a), a), k);
+      count += size;
+    }
+    assert.equal(count, a*a);
+    assert.equal(offset(0, a), 1-a);
+    assert.equal(offset(1, a), a-1);
+  }
+}
 // Run from the repository root after bash wasm/build.sh.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -9,10 +23,9 @@ for (const file of ['wasm/index.html', 'rta.html']) {
     vm.compileFunction(block[1]);
 
   // Run the functions from the actual pages without a DOM or audio device.
-  const wasm = file.startsWith('wasm');
-  const target = wasm ? 'labComputeTarget' : 'computeLabTarget';
-  const names = [target, 'labOffset', 'labEstimate', ...(wasm
-    ? ['labGetHann', 'labU'] : ['getLabHann', 'srcSample', 'sampleU'])];
+  if (file.startsWith('wasm')) continue; // exercised via WASM below
+  const target = 'computeLabTarget';
+  const names = [target, 'labOffset', 'labEstimate', 'getLabHann', 'srcSample', 'sampleU'];
   const defs = names.map(name => {
     const start = html.indexOf('    function ' + name + '(');
     const end = html.indexOf('\n    }', start);
@@ -34,24 +47,14 @@ for (const file of ['wasm/index.html', 'rta.html']) {
       assert(Math.abs(est[i]-expected) < 1e-7);
     }
   }
-  for (const a of [...Array.from({length:64}, (_,i) => i+1), 960, 6600]) {
-    let count = 0;
-    for (let k = 1-a; k < a; k++) {
-      const size = a-Math.abs(k);
-      for (const rank of [count, count+size-1])
-        assert.equal(ctx.labOffset((rank+0.5)/(a*a), a), k);
-      count += size;
-    }
-    assert.equal(count, a*a);
-    assert.equal(ctx.labOffset(0, a), 1-a);
-    assert.equal(ctx.labOffset(1, a), a-1);
-  }
+  checkQuantiles(ctx.labOffset);
   console.log(file, 'OK: 6 impulses, 66 CDF apertures');
 }
 if (process.argv.includes('--js-only')) process.exit(0);
 
 const wasmBytes = fs.readFileSync('wasm/raydrone.wasm');
 const ex = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes)).exports;
+checkQuantiles(ex.lab_quantile);
 const D = ex.lab_grain();
 const view = ptr => new Float32Array(ex.memory.buffer, ptr, D);
 const sample = view(ex.sample_ptr());

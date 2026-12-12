@@ -1,26 +1,7 @@
-// RayDrone — simplified granular engine (per-instance, std).
-//
-// A direct, slimmed-down port of `wasm/raydrone.rs`. The core idea is intact:
-// each grain is a "ray" cast at a random offset inside the dispersion cone
-// around the focus, and the drone *emerges* from the convergence of N rays.
-//
-// What the simplified VERSION keeps:
-//   - Continuous grain cloud, per-sample mixing (no voice cap clicks, no jitter).
-//   - Low-discrepancy sampling (golden-ratio quasi-Monte Carlo) for smooth render.
-//   - Triangular dispersion around the focus (the "depth of field").
-//   - Catmull-Rom interpolation, micro-detune, equal-power stereo spread.
-//   - Freeverb-lite stereo reverb + DC blocker + soft clip.
-//
-// What it drops vs. the WASM engine (to stay "simple"): chromatic aberration,
-// Russian-roulette bounces, recursive autoevolution, ambient foci, microtonal
-// scales, inverse tracing and the Convergence Lab.
-
+//! Per-instance B renderer for WAV and live input. The host supplies buffers
+//! off the audio thread. Only selected voices and their fades enter the mix.
 use std::f32::consts::PI;
-
-// Shared DSP kernel — the same primitives the WASM engine links (one source of
-// truth). `tri_inv` stays local here because the VST uses the hardware sqrt while
-// the WASM build uses a no_std Newton approximation; unifying them would change
-// the render.
+use raydrone_core::{clean_audio, selector::{self, GRID, HOP, TOP}};
 use raydrone_core::{
     clampf, music::semitone_ratio, sample_at, soft, sqrtf, tri_inv, win_at, DcBlocker, Reverb,
 };
@@ -47,9 +28,6 @@ fn sample_at_wrapped(sample: &[f32], pos: f32) -> f32 {
 // B uses the web engine's Top 36 scoring and default inertia (0.25).
 // 400 rays/s × 150 ms gives 60 candidates at steady state without bounces.
 pub const DEFAULT_DENSITY: f32 = 400.0;
-const TOP: usize = 36;
-const HOP: usize = 512;
-const GRID: usize = 256;
 const CACHE: usize = 1024;
 const WIN: usize = 2048;
 const MAX_VOICES: usize = 512;
@@ -232,7 +210,7 @@ impl Engine {
     }
 
     pub fn set_sample_rate(&mut self, sr: f32) {
-        self.host_sr = if sr > 1.0 { sr } else { 44100.0 };
+        self.host_sr = if sr.is_finite() && sr > 1.0 { sr } else { 44100.0 };
         self.update_coeffs();
     }
 
@@ -245,7 +223,7 @@ impl Engine {
     pub fn load(&mut self, sample: Vec<f32>, sr: f32) -> Vec<f32> {
         self.live = false;
         let old = std::mem::replace(&mut self.sample, sample);
-        self.samp_sr = if sr > 1.0 { sr } else { 44100.0 };
+        self.samp_sr = if sr.is_finite() && sr > 1.0 { sr } else { 44100.0 };
         self.reset_runtime(false);
         old
     }
@@ -259,7 +237,7 @@ impl Engine {
     #[must_use]
     pub fn begin_live_capture(&mut self, buf: Vec<f32>, sr: f32) -> Vec<f32> {
         let old = std::mem::replace(&mut self.sample, buf);
-        self.samp_sr = if sr > 1.0 { sr } else { 44100.0 };
+        self.samp_sr = if sr.is_finite() && sr > 1.0 { sr } else { 44100.0 };
         self.cap_w = 0;
         self.live = true;
         self.reset_runtime(false);
@@ -271,7 +249,7 @@ impl Engine {
     pub fn push_input(&mut self, x: f32) {
         if self.live && !self.sample.is_empty() {
             self.power[(self.cap_w / HOP) % CACHE].0 = usize::MAX;
-            self.sample[self.cap_w] = x;
+            self.sample[self.cap_w] = clean_audio(x);
             self.cap_w += 1;
             if self.cap_w >= self.sample.len() {
                 self.cap_w = 0;
@@ -280,6 +258,7 @@ impl Engine {
     }
 
     pub fn reset(&mut self) {
+        self.key_ratios.clear();
         self.reset_runtime(true);
     }
 
@@ -310,7 +289,7 @@ impl Engine {
 
     // ── Setters from the plugin ─────────────────────────────────────────────
     pub fn set_density(&mut self, rays_per_s: f32) {
-        self.grain_rate = rays_per_s.max(0.0);
+        self.grain_rate = rays_per_s.max(0.0).min(100_000.0);
     }
     pub fn set_aperture_ms(&mut self, ms: f32) {
         self.aperture_ms = ms.max(0.0);
@@ -508,7 +487,7 @@ impl Engine {
         if cached.0 != bin {
             let start = bin * HOP;
             let chunk = &self.sample[start..(start + HOP).min(self.sample.len())];
-            let sum: f32 = chunk.iter().map(|x| x * x).sum();
+            let sum: f32 = chunk.iter().map(|&x| { let y = clean_audio(x); y * y }).sum();
             *cached = (bin, sum / chunk.len() as f32);
         }
         cached.1
@@ -543,12 +522,8 @@ impl Engine {
             let b = bin(v.pos);
             let local = counts[b] as f32 + 0.5 * (counts[b - 1] + counts[b + 1]) as f32;
             let envelope = win_at(&self.window, (v.age * v.inv_dur).min(1.0));
-            let mut key = v.id.wrapping_mul(0x85eb_ca6b);
-            key = (key ^ (key >> 16)).wrapping_mul(0xc2b2_ae35);
-            let priority = (key >> 8) as f32 / 16_777_216.0;
-            let score = self.local_rms(v.pos) * 0.40 + envelope * 0.12 + priority * 0.60
-                + (1.0 / (1.0 + local)) * 0.05
-                + if v.selected { 0.0625 } else { 0.0 };
+            let score = selector::score(v.id, self.local_rms(v.pos), envelope, local,
+                v.selected, selector::INERTIA);
             self.ranking.push((i, score));
             self.voices[i].selected = false;
         }
@@ -563,7 +538,7 @@ impl Engine {
     // One stereo output frame.
     #[inline]
     pub fn tick(&mut self) -> (f32, f32) {
-        if self.sample.len() < 2 {
+        if self.is_empty() {
             return (0.0, 0.0);
         }
         let rate_ps = self.grain_rate / self.host_sr;
@@ -578,7 +553,7 @@ impl Engine {
             self.until_selection += (self.host_sr / 100.0).max(1.0);
         }
         self.until_selection -= 1.0;
-        let fade = 1.0 / (self.host_sr * 0.012).max(1.0);
+        let fade = 1.0 / (self.host_sr * selector::FADE_SECONDS).max(1.0);
         let mut accl = 0.0f32;
         let mut accr = 0.0f32;
         let mut k = 0usize;
@@ -621,7 +596,7 @@ impl Engine {
                 } else {
                     sample_at(&self.sample, v.pos)
                 };
-                let s = raw * win_at(&self.window, ph) * v.gain * v.mix;
+                let s = clean_audio(raw) * win_at(&self.window, ph) * v.gain * v.mix;
                 accl += s * v.panl;
                 accr += s * v.panr;
             }
@@ -636,6 +611,11 @@ impl Engine {
 
         let (rl, rr) = self.reverb.process(accl * self.master, accr * self.master);
         let (yl, yr) = self.dc.process(rl, rr);
+        if !yl.is_finite() || !yr.is_finite() {
+            self.dc.reset();
+            self.reverb.reset();
+            return (0.0, 0.0);
+        }
         let ol = soft(yl);
         let orr = soft(yr);
 
@@ -808,6 +788,24 @@ mod tests {
         assert_eq!(e.bin_power(0), 1.0);
         e.push_input(0.0);
         assert!(e.bin_power(0) < 1.0);
+    }
+
+    #[test]
+    fn live_input_recovers_after_nonfinite_values() {
+        let mut e = Engine::new(48000.0);
+        let _ = e.begin_live_capture(vec![0.0; 4800], 48000.0);
+        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            e.push_input(x);
+        }
+        assert!(e.sample.iter().all(|v| v.is_finite()));
+        let mut peak = 0.0_f32;
+        for i in 0..48000 {
+            e.push_input((i as f32 * 0.03).sin());
+            let (l,r) = e.tick();
+            assert!(l.is_finite() && r.is_finite());
+            peak = peak.max(l.abs());
+        }
+        assert!(peak > 0.001);
     }
 
     #[test]

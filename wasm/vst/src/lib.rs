@@ -239,6 +239,29 @@ impl Default for RayDroneParams {
     }
 }
 
+impl RayDrone {
+    fn handle_note(&mut self, event: NoteEvent<()>) {
+        let (note, held) = match event {
+            NoteEvent::NoteOn { note, velocity, .. } => (note, velocity > 0.0),
+            NoteEvent::NoteOff { note, .. } | NoteEvent::Choke { note, .. } => (note, false),
+            _ => return,
+        };
+        if let Some(state) = self.midi_held.get_mut(note as usize) {
+            *state = held;
+        }
+    }
+
+    fn update_keys(&mut self) {
+        let mut held = self.midi_held;
+        if let Ok(keys) = self.keys.try_lock() {
+            for (note, key) in held.iter_mut().zip(keys.iter()) {
+                *note |= *key;
+            }
+        }
+        self.engine.set_keys(&held, 60);
+    }
+}
+
 impl Plugin for RayDrone {
     const NAME: &'static str = "RayDrone";
     const VENDOR: &'static str = "RayDrone";
@@ -307,6 +330,8 @@ impl Plugin for RayDrone {
         self.host_sr
             .store(buffer_config.sample_rate.to_bits(), Ordering::Relaxed);
 
+        // A pending GUI command from the previous state must not override recall.
+        self.pending.lock().unwrap().take();
         // Restore a persisted scene (DAW project recall), or fall back to a
         // built-in so the plugin makes sound out of the box.
         {
@@ -325,7 +350,7 @@ impl Plugin for RayDrone {
                 return true;
             }
         }
-        if self.engine.is_empty() {
+        {
             let path = self.params.sample_path.lock().unwrap().clone();
             let (data, sr, name): (Vec<f32>, f32, String) = match path {
                 // A built-in scene was saved with the project.
@@ -361,6 +386,7 @@ impl Plugin for RayDrone {
     }
 
     fn reset(&mut self) {
+        self.midi_held.fill(false);
         self.engine.reset();
     }
 
@@ -387,20 +413,15 @@ impl Plugin for RayDrone {
             }
         }
 
-        // Union of MIDI notes and the on-screen piano → held pitches.
-        let mut held = self.midi_held;
-        if let Ok(ui_keys) = self.keys.try_lock() {
-            for (h, &k) in held.iter_mut().zip(ui_keys.iter()) {
-                *h |= k;
-            }
-        }
-        self.engine.set_keys(&held, 60);
-        let mut next_event = context.next_event();
-
-        // Bypass: pass the input straight through, untouched.
+        // A bypassed block still carries MIDI, even when it has zero frames.
         if self.params.bypass.value() {
+            while let Some(event) = context.next_event() {
+                self.handle_note(event);
+            }
             return ProcessStatus::Normal;
         }
+        self.update_keys();
+        let mut next_event = context.next_event();
 
         // Push current parameter values to the engine.
         self.engine.set_density(self.params.density.value());
@@ -418,21 +439,9 @@ impl Plugin for RayDrone {
                 .as_ref()
                 .is_some_and(|event| event.timing() as usize <= sample_offset)
             {
-                match next_event.take().unwrap() {
-                    NoteEvent::NoteOn { note, .. } => self.midi_held[note as usize] = true,
-                    NoteEvent::NoteOff { note, .. } | NoteEvent::Choke { note, .. } => {
-                        self.midi_held[note as usize] = false
-                    }
-                    _ => {}
-                }
+                self.handle_note(next_event.take().unwrap());
                 next_event = context.next_event();
-                let mut held = self.midi_held;
-                if let Ok(ui_keys) = self.keys.try_lock() {
-                    for (state, &pressed) in held.iter_mut().zip(ui_keys.iter()) {
-                        *state |= pressed;
-                    }
-                }
-                self.engine.set_keys(&held, 60);
+                self.update_keys();
             }
             self.engine.set_master(self.params.master.smoothed.next());
             let mix = self.params.mix.smoothed.next();
@@ -441,8 +450,8 @@ impl Plugin for RayDrone {
             let mut ch = frame.iter_mut();
             let c0 = ch.next();
             let c1 = ch.next();
-            let il = c0.as_deref().copied().unwrap_or(0.0);
-            let ir = c1.as_deref().copied().unwrap_or(il);
+            let il = raydrone_core::clean_audio(c0.as_deref().copied().unwrap_or(0.0));
+            let ir = raydrone_core::clean_audio(c1.as_deref().copied().unwrap_or(il));
 
             // Feed the input into the live-capture buffer, then render one frame.
             self.engine.push_input(0.5 * (il + ir));
@@ -534,7 +543,7 @@ fn draw_ui(
                 )
                 .fill(if by { ACCENT } else { BG1 })
                 .corner_radius(6)
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(70)));
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(70)));
                 if ui.add(btn).clicked() {
                     setter.begin_set_parameter(&params.bypass);
                     setter.set_parameter(&params.bypass, !by);
@@ -707,7 +716,7 @@ fn draw_visualizer(ui: &mut egui::Ui, viz: &Viz, base_focus: f32, evolve: f32) {
     p.rect_stroke(
         rect,
         rounding,
-        egui::Stroke::new(1.0, egui::Color32::from_gray(34)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(34)),
         egui::StrokeKind::Inside,
     );
 
@@ -746,7 +755,7 @@ fn draw_visualizer(ui: &mut egui::Ui, viz: &Viz, base_focus: f32, evolve: f32) {
         p.circle_stroke(
             apex,
             orbit_r,
-            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(40, 230, 220, 60)),
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(40, 230, 220, 60)),
         );
         p.circle_filled(od, 2.0, CYAN);
         p.text(
@@ -766,14 +775,14 @@ fn draw_visualizer(ui: &mut egui::Ui, viz: &Viz, base_focus: f32, evolve: f32) {
             let h = peak.clamp(0.0, 1.0) * 18.0;
             p.line_segment(
                 [egui::pos2(x, base_y - h), egui::pos2(x, base_y + h)],
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 70, 80)),
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 70, 80)),
             );
         }
     }
     // Baseline.
     p.line_segment(
         [egui::pos2(left, base_y), egui::pos2(left + width, base_y)],
-        egui::Stroke::new(1.0, egui::Color32::from_gray(55)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(55)),
     );
 
     // Dispersion cone (depth of field) around the focus.
@@ -824,7 +833,7 @@ fn draw_visualizer(ui: &mut egui::Ui, viz: &Viz, base_focus: f32, evolve: f32) {
     p.line_segment(
         [apex, egui::pos2(focus_x, base_y)],
         egui::Stroke::new(
-            1.0,
+            1.0_f32,
             egui::Color32::from_rgba_unmultiplied(255, 255, 255, 60),
         ),
     );
@@ -859,7 +868,7 @@ fn draw_output_panel(ui: &mut egui::Ui, viz: &Viz) {
     p.rect_stroke(
         rect,
         rounding,
-        egui::Stroke::new(1.0, egui::Color32::from_gray(34)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(34)),
         egui::StrokeKind::Inside,
     );
 
@@ -887,13 +896,13 @@ fn draw_output_panel(ui: &mut egui::Ui, viz: &Viz) {
             egui::pos2(x, y)
         })
         .collect();
-    p.add(egui::Shape::line(pts, egui::Stroke::new(1.2, CYAN)));
+    p.add(egui::Shape::line(pts, egui::Stroke::new(1.2_f32, CYAN)));
     p.line_segment(
         [
             egui::pos2(left, spec_top),
             egui::pos2(left + width, spec_top),
         ],
-        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(40, 230, 220, 30)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(40, 230, 220, 30)),
     );
 
     // Spectrum (bottom half): Hann-windowed FFT magnitude, log-spaced bars —
@@ -1117,7 +1126,7 @@ fn section_header(ui: &mut egui::Ui, text: &str) {
         let y = r.center().y;
         ui.painter().line_segment(
             [egui::pos2(r.left() + 6.0, y), egui::pos2(r.right(), y)],
-            egui::Stroke::new(1.0, egui::Color32::from_gray(36)),
+            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(36)),
         );
     });
     ui.add_space(4.0);
@@ -1188,24 +1197,24 @@ fn knob(
         radius,
         a0,
         a1,
-        egui::Stroke::new(3.0, egui::Color32::from_gray(42)),
+        egui::Stroke::new(3.0_f32, egui::Color32::from_gray(42)),
     );
-    paint_arc(&p, center, radius, a0, av, egui::Stroke::new(3.0, accent));
+    paint_arc(&p, center, radius, a0, av, egui::Stroke::new(3.0_f32, accent));
     p.circle_filled(center, radius - 5.0, egui::Color32::from_rgb(22, 22, 32));
     p.circle_stroke(
         center,
         radius - 5.0,
-        egui::Stroke::new(1.0, egui::Color32::from_gray(58)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(58)),
     );
     if resp.hovered() {
-        p.circle_stroke(center, radius - 5.0, egui::Stroke::new(1.0, accent));
+        p.circle_stroke(center, radius - 5.0, egui::Stroke::new(1.0_f32, accent));
     }
     let inner = egui::pos2(center.x + 5.0 * av.cos(), center.y + 5.0 * av.sin());
     let outer = egui::pos2(
         center.x + (radius - 8.0) * av.cos(),
         center.y + (radius - 8.0) * av.sin(),
     );
-    p.line_segment([inner, outer], egui::Stroke::new(2.5, egui::Color32::WHITE));
+    p.line_segment([inner, outer], egui::Stroke::new(2.5_f32, egui::Color32::WHITE));
 
     // Caption: name normally, live value while hovered/dragged.
     let caption = if resp.hovered() || resp.dragged() {
@@ -1226,7 +1235,7 @@ fn knob(
 fn knob_group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(BG1)
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(34)))
+        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(34)))
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
@@ -1346,7 +1355,7 @@ fn draw_piano(ui: &mut egui::Ui, keys: &Arc<Mutex<[bool; 128]>>) {
         p.rect_stroke(
             white_rect(i),
             low,
-            egui::Stroke::new(1.0, egui::Color32::from_gray(40)),
+            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(40)),
             egui::StrokeKind::Inside,
         );
     }
@@ -1468,6 +1477,9 @@ fn load_wav(path: &Path) -> Result<(Vec<f32>, f32), String> {
         }
     };
 
+    if interleaved.iter().any(|x| !x.is_finite()) {
+        return Err("invalid WAV: non-finite sample".into());
+    }
     if interleaved.len() % ch != 0 {
         return Err("truncated WAV frame".to_string());
     }
@@ -1482,9 +1494,11 @@ fn load_wav(path: &Path) -> Result<(Vec<f32>, f32), String> {
             .collect()
     };
 
-    if mono.len() < 2 {
+    if mono.len() < 4 {
         return Err("empty or too short".to_string());
     }
+    let mut mono = mono;
+    mono.iter_mut().for_each(|x| *x = raydrone_core::clean_audio(*x));
     Ok((mono, sr))
 }
 
@@ -1516,3 +1530,6 @@ impl Vst3Plugin for RayDrone {
 
 nih_export_clap!(RayDrone);
 nih_export_vst3!(RayDrone);
+
+#[cfg(test)]
+mod transport_tests;

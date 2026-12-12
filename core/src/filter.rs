@@ -1,194 +1,143 @@
-// Musical resonant filter for RayDrone — the "swell" of a pad.
-//
-// A stereo TPT state-variable low-pass (Zavalishin / Simper topology: stable at
-// any cutoff, clean resonance) with an optional cutoff LFO whose rate is set in
-// Hz — the UI derives that from BPM + a note division, so the filter sweep locks
-// to the track's tempo. `core`-side and `no_std`, shared by both engines.
-//
-// `no_std` means no `tan`, so we approximate `tan(pi*fc/sr)` with Bhaskara's
-// sine (error < ~0.2 %, far below audible for a filter coefficient).
 
-use crate::clampf;
+use crate::{clampf, exp2f};
 
-const PI: f32 = core::f32::consts::PI;
-
-// Bhaskara I sine approximation, valid on [0, pi]. ~0.16% max error.
-#[inline]
-fn bsin(x: f32) -> f32 {
-    16.0 * x * (PI - x) / (5.0 * PI * PI - 4.0 * x * (PI - x))
-}
-
-// tan(w) for w in [0, pi/2) via sin/cos, both from Bhaskara (cos w = sin(pi/2+w)).
-#[inline]
-fn tan_w(w: f32) -> f32 {
-    let s = bsin(w);
-    let c = bsin(PI * 0.5 + w);
-    s / if c < 1e-4 { 1e-4 } else { c }
-}
-
-#[derive(Clone, Copy, Default)]
-struct Svf {
-    ic1: f32, // integrator states
-    ic2: f32,
-}
-
-impl Svf {
-    #[inline]
-    fn lp(&mut self, v0: f32, a1: f32, a2: f32, a3: f32) -> f32 {
-        let v3 = v0 - self.ic2;
-        let v1 = a1 * self.ic1 + a2 * v3;
-        let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
-        self.ic1 = 2.0 * v1 - self.ic1;
-        self.ic2 = 2.0 * v2 - self.ic2;
-        v2 // low-pass output
-    }
-}
-
+// Topology-preserving state-variable lowpass. Its integrator states remain
+// well behaved as cutoff moves; Q, Hz and octave depth are physical units.
 pub struct Filter {
-    l: Svf,
-    r: Svf,
-    sr: f32,
-    base_cut: f32, // Hz
-    res: f32,      // 0..1 (0 = none, →1 = self-oscillation-ish)
-    // Tempo LFO: triangle sweeping the cutoff upward by up to `lfo_depth` octaves.
-    lfo_phase: f32,
-    lfo_inc: f32, // cycles per sample
-    lfo_depth: f32,
     enabled: bool,
-    // Cached coefficients (recomputed each sample only when the LFO moves cutoff).
-    cur_cut: f32,
+    sample_rate: f32,
+    cutoff: f32,
+    resonance: f32,
+    lfo_rate: f32,
+    lfo_depth: f32,
+    lfo_phase: f32,
+    state: [[f32; 2]; 2],
     a1: f32,
     a2: f32,
     a3: f32,
+    k: f32,
+    dirty: bool,
+    coefficient_tick: u32,
 }
-
 impl Filter {
     pub const fn new() -> Self {
-        Filter {
-            l: Svf { ic1: 0.0, ic2: 0.0 },
-            r: Svf { ic1: 0.0, ic2: 0.0 },
-            sr: 44100.0,
-            base_cut: 20000.0,
-            res: 0.0,
-            lfo_phase: 0.0,
-            lfo_inc: 0.0,
+        Self {
+            enabled: true,
+            sample_rate: 44100.0,
+            cutoff: 44100.0,
+            resonance: 0.0,
+            lfo_rate: 0.0,
             lfo_depth: 0.0,
-            enabled: false,
-            cur_cut: -1.0,
-            a1: 0.0,
+            lfo_phase: 0.0,
+            state: [[0.0; 2]; 2],
+            a1: 1.0,
             a2: 0.0,
             a3: 0.0,
+            k: 1.4142135,
+            dirty: true,
+            coefficient_tick: 0,
         }
     }
-
-    pub fn set_sample_rate(&mut self, sr: f32) {
-        self.sr = if sr.is_finite() && sr > 1.0 { sr } else { 44100.0 };
-        self.cur_cut = -1.0; // force coeff recompute
-    }
-
-    /// Cutoff in Hz and resonance 0..1. `enabled` is on whenever cutoff is below
-    /// roughly Nyquist (otherwise it's a no-op pass-through and we bypass).
-    pub fn set(&mut self, cutoff_hz: f32, res01: f32) {
-        self.base_cut = clampf(cutoff_hz, 20.0, self.sr * 0.45);
-        self.res = clampf(res01, 0.0, 1.0);
-        self.enabled = cutoff_hz < self.sr * 0.45 || self.lfo_depth > 0.0;
-        self.cur_cut = -1.0;
-    }
-
-    /// Cutoff LFO: `rate_hz` is the sweep frequency (UI computes it from BPM and a
-    /// note division), `depth_oct` how many octaves it opens the filter (0 = off).
-    pub fn set_lfo(&mut self, rate_hz: f32, depth_oct: f32) {
-        self.lfo_inc = clampf(rate_hz, 0.0, 100.0) / self.sr;
-        self.lfo_depth = clampf(depth_oct, 0.0, 6.0);
-        self.enabled = self.base_cut < self.sr * 0.45 || self.lfo_depth > 0.0;
-        self.cur_cut = -1.0;
-    }
-
-    pub fn set_enabled(&mut self, on: bool) {
-        self.enabled = on;
-    }
-
+    pub fn set_enabled(&mut self, enabled: bool) { self.enabled = enabled; }
     pub fn reset(&mut self) {
-        self.l = Svf::default();
-        self.r = Svf::default();
+        self.state = [[0.0; 2]; 2];
         self.lfo_phase = 0.0;
-        self.cur_cut = -1.0;
+        self.dirty = true;
+        self.coefficient_tick = 0;
     }
-
-    #[inline]
-    fn recompute(&mut self, cut: f32) {
-        let cut = clampf(cut, 20.0, self.sr * 0.45);
-        self.cur_cut = cut;
-        let g = tan_w(PI * cut / self.sr);
-        let k = 2.0 - 1.9 * self.res; // res 0..1 → k 2..0.1 (Q = 1/k)
-        self.a1 = 1.0 / (1.0 + g * (g + k));
+    pub fn set_sample_rate(&mut self, sr: f32) {
+        self.sample_rate = if sr.is_finite() {
+            sr.max(8000.0).min(384000.0)
+        } else {
+            44100.0
+        };
+        self.dirty = true;
+    }
+    pub fn set(&mut self, cutoff: f32, res: f32) {
+        let cutoff = clampf(cutoff, 10.0, self.sample_rate * 0.5);
+        let res = clampf(res, 0.0, 1.0);
+        self.dirty |= cutoff != self.cutoff || res != self.resonance;
+        self.cutoff = cutoff;
+        self.resonance = res;
+    }
+    pub fn set_lfo(&mut self, rate: f32, depth: f32) {
+        self.lfo_rate = clampf(rate, 0.0, 100.0);
+        self.lfo_depth = clampf(depth, 0.0, 12.0);
+        self.dirty = true;
+    }
+    pub fn effective_cutoff(&self) -> f32 {
+        let triangle = 1.0 - (2.0 * self.lfo_phase - 1.0).abs();
+        // Shift the sweep down when the upper half would exceed Nyquist.
+        // Clipping the triangle instead leaves part of each cycle fully open.
+        let center = self.cutoff.min(self.sample_rate * 0.49 / exp2f(self.lfo_depth));
+        clampf(
+            center * exp2f((triangle * 2.0 - 1.0) * self.lfo_depth),
+            10.0,
+            self.sample_rate * 0.49,
+        )
+    }
+    fn coefficients(&mut self) {
+        let x = core::f32::consts::PI * self.effective_cutoff() / self.sample_rate;
+        let x2 = x * x;
+        // sin/cos Taylor on [0, 0.49*pi], used at control rate, not libm.
+        let sin = x
+            * (1.0
+                + x2 * (-1.0 / 6.0
+                    + x2 * (1.0 / 120.0
+                        + x2 * (-1.0 / 5040.0 + x2 * (1.0 / 362880.0 - x2 / 39916800.0)))));
+        let cos = 1.0
+            + x2 * (-1.0 / 2.0
+                + x2 * (1.0 / 24.0
+                    + x2 * (-1.0 / 720.0
+                        + x2 * (1.0 / 40320.0 + x2 * (-1.0 / 3628800.0 + x2 / 479001600.0)))));
+        let g = sin / cos;
+        let q = 0.70710677 + self.resonance * 11.292893;
+        self.k = 1.0 / q;
+        self.a1 = 1.0 / (1.0 + g * (g + self.k));
         self.a2 = g * self.a1;
         self.a3 = g * self.a2;
+        self.dirty = false;
     }
-
-    /// One stereo frame.
     #[inline]
-    pub fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
-        if !self.enabled {
-            return (l, r);
+    pub fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        if !self.enabled || self.cutoff >= self.sample_rate * 0.49 && self.lfo_depth == 0.0 {
+            self.state = [[0.0; 2]; 2];
+            return (left, right);
         }
-        // Tempo LFO sweeps the cutoff up by up to `lfo_depth` octaves (triangle).
-        let cut = if self.lfo_depth > 0.0 && self.lfo_inc > 0.0 {
-            let tri = 1.0 - (2.0 * self.lfo_phase - 1.0).abs(); // 0..1..0
-            self.lfo_phase += self.lfo_inc;
-            if self.lfo_phase >= 1.0 {
-                self.lfo_phase -= 1.0;
-            }
-            // Give the sweep headroom: `recompute` clamps to the same ceiling
-            // (sr*0.45) that `base_cut` can already sit at (e.g. cutoff left
-            // "fully open"), so without this the LFO has nowhere to sweep up
-            // into and `depth` does nothing audible. Scale the swept base down
-            // so its peak excursion (oct == lfo_depth) lands at the ceiling
-            // instead of being silently clipped there every cycle.
-            let ceiling = self.sr * 0.45;
-            let peak_factor = pow2(self.lfo_depth);
-            let swept_base = if self.base_cut * peak_factor > ceiling {
-                ceiling / peak_factor
+        if self.dirty || (self.lfo_depth > 0.0 && self.coefficient_tick == 0) {
+            self.coefficients();
+        }
+        self.coefficient_tick = (self.coefficient_tick + 1) % 16;
+        self.lfo_phase += self.lfo_rate / self.sample_rate;
+        if self.lfo_phase >= 1.0 {
+            self.lfo_phase -= 1.0;
+        }
+        let mut out = [0.0; 2];
+        for (ch, input) in [left, right].iter().enumerate() {
+            let v3 = input - self.state[ch][1];
+            let v1 = self.a1 * self.state[ch][0] + self.a2 * v3;
+            let v2 = self.state[ch][1] + self.a2 * self.state[ch][0] + self.a3 * v3;
+            self.state[ch][0] = 2.0 * v1 - self.state[ch][0];
+            self.state[ch][1] = 2.0 * v2 - self.state[ch][1];
+            if v2.is_finite() {
+                out[ch] = v2;
             } else {
-                self.base_cut
-            };
-            // 2^(depth·tri) via the integer-octave + fractional blend; cheap & smooth.
-            let oct = self.lfo_depth * tri;
-            swept_base * pow2(oct)
-        } else {
-            self.base_cut
-        };
-        // Recompute coeffs only when the cutoff actually moved (static = once).
-        if (cut - self.cur_cut).abs() > 0.5 {
-            self.recompute(cut);
+                self.state[ch] = [0.0; 2];
+            }
         }
-        let (a1, a2, a3) = (self.a1, self.a2, self.a3);
-        (self.l.lp(l, a1, a2, a3), self.r.lp(r, a1, a2, a3))
+        (out[0], out[1])
     }
 }
-
 impl Default for Filter {
     fn default() -> Self {
         Self::new()
     }
 }
 
-// 2^x for x >= 0, no_std: 2^floor(x) times a small-poly fractional part.
-// The 0.693_147 coefficient is intentionally ln(2) (the minimax poly's leading
-// term) — not a typo'd PI/E/SQRT_2, so silence clippy's approx-constant lint.
-#[inline]
-#[allow(clippy::approx_constant)]
-fn pow2(x: f32) -> f32 {
-    let i = x as u32;
-    let f = x - i as f32; // 0..1
-    // 2^f ≈ 1 + f·(0.6931 + f·(0.2402 + f·0.0558)) — ~0.1% on [0,1].
-    let frac = 1.0 + f * (0.693_147 + f * (0.240_226 + f * 0.055_82));
-    ((1u32 << i.min(30)) as f32) * frac
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::f32::consts::PI;
 
     // Crude single-bin energy of the filter's response to a sine at `freq`.
     fn response(filter: &mut Filter, freq: f32, sr: f32) -> f32 {
@@ -287,7 +236,7 @@ mod tests {
     #[test]
     fn pow2_is_close() {
         for &x in &[0.0f32, 0.5, 1.0, 2.3, 4.0, 6.0] {
-            let approx = pow2(x);
+            let approx = exp2f(x);
             let exact = 2.0f32.powf(x);
             assert!((approx - exact).abs() / exact < 5e-3, "pow2({x})={approx} vs {exact}");
         }

@@ -30,6 +30,15 @@ const check = (name, cond, extra = '') => {
 const WIN = 2048;
 check('exports the fixed window capacity', ex.window_capacity() === WIN, `${ex.window_capacity()} samples`);
 check('exports a block capacity >= AudioWorklet quantum', ex.block_capacity() >= BLOCK, `${ex.block_capacity()} samples`);
+check('exports configurable ray population', typeof ex.set_ray_population === 'function' && typeof ex.simulated_rays === 'function');
+check('uses 2K as the default musical population', ex.ray_population() === 2000, `${ex.ray_population()} rays`);
+check('uses 25% as the default musical inertia', Math.abs(ex.top36_inertia() - 0.25) < 1e-5, `${ex.top36_inertia()}`);
+ex.set_ray_population(8000);
+check('accepts the 8K research population', ex.ray_population() === 8000, `${ex.ray_population()} rays`);
+ex.set_ray_population(512);
+ex.set_top36_inertia(0.35);
+check('accepts bounded Top-36 inertia', Math.abs(ex.top36_inertia() - 0.35) < 1e-5, `${ex.top36_inertia()}`);
+ex.set_top36_inertia(0);
 const win = new Float32Array(WIN);
 for (let i = 0; i < WIN; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (WIN - 1));
 f32(ex.window_ptr(), WIN).set(win);
@@ -45,7 +54,7 @@ ex.set_sample(len, SR);
 
 // 3) Params: a continuous drone. set_params(focus_s, aperture_s, grain_ms, grain_rate, gain, master)
 ex.set_mode(1); // golden-ratio QMC
-ex.set_params(1.0, 0.25, 150, 220, 0.3, 1.0);
+ex.set_cloud(1.0, 0.25, 150, 220, 0.3, 1.0);
 ex.set_space(0.6, 0.0); // stereo width, no octave shimmer
 ex.set_reverb(0.0); // dry first
 
@@ -81,11 +90,17 @@ check('output is audible (rms > 1e-4)', dry.rms > 1e-4, `rms=${dry.rms.toExponen
 check('output within soft-clip bounds (peak <= 0.7)', dry.peak <= 0.7 + 1e-6, `peak=${dry.peak.toFixed(4)}`);
 check('rays are spawning', (ex.spawn_count() >>> 0) > 0, `${ex.spawn_count() >>> 0} grains`);
 check('voices are active', (ex.active_voices() >>> 0) > 0, `${ex.active_voices() >>> 0} voices`);
+check('granular output is hard-limited to Top-36', (ex.active_voices() >>> 0) <= 36, `${ex.active_voices() >>> 0} voices`);
+check('simulation population is reported separately', (ex.simulated_rays() >>> 0) >= (ex.active_voices() >>> 0), `${ex.simulated_rays()} simulated / ${ex.active_voices()} audible`);
+check('simulation fills its configured population independently of audible voices', (ex.simulated_rays() >>> 0) === (ex.ray_population() >>> 0), `${ex.simulated_rays()} / ${ex.ray_population()} rays`);
+check('Top-36 retention is finite and bounded', Number.isFinite(ex.top36_mean_retention()) && ex.top36_mean_retention() >= 0 && ex.top36_mean_retention() <= 1, `${(ex.top36_mean_retention() * 100).toFixed(2)}%`);
+check('Top-36 entry/exit counters are exported', typeof ex.top36_entries === 'function' && typeof ex.top36_exits === 'function');
+check('Top-36 physical descriptors are finite', [ex.top36_pitch_mean(), ex.top36_pitch_median(), ex.top36_age_mean_s(), ex.top36_energy_mean(), ex.top36_effective_duration_mean_s()].every(Number.isFinite));
 
 console.log('\n[reverb tail]');
 ex.set_reverb(0.6);
 run(100); // let the tail build
-ex.set_params(1.0, 0.25, 150, 0, 0.3, 1.0); // grain_rate=0 → stop spawning new rays
+ex.set_cloud(1.0, 0.25, 150, 0, 0.3, 1.0); // grain_rate=0 → stop spawning new rays
 run(60); // let existing grains die out; only the reverb tail should remain
 const tail = run(40);
 check('reverb leaves a decaying tail after rays stop', tail.rms > 1e-5 && tail.rms < dry.rms, `tail rms=${tail.rms.toExponential(2)}`);
@@ -97,7 +112,7 @@ const ratios = Float32Array.from([1.0, 9 / 8, 5 / 4, 4 / 3, 3 / 2, 5 / 3, 15 / 8
 const sc = Math.min(ratios.length, ex.scale_capacity());
 f32(ex.scale_ptr(), sc).set(ratios.subarray(0, sc));
 ex.set_scale(sc);
-ex.set_params(1.0, 0.25, 150, 220, 0.3, 1.0);
+ex.set_cloud(1.0, 0.25, 150, 220, 0.3, 1.0);
 const scaled = run(120);
 check('renders cleanly with a microtonal scale', scaled.nonFinite === 0 && scaled.rms > 1e-4, `rms=${scaled.rms.toExponential(2)}`);
 
@@ -107,7 +122,7 @@ const chord = Float32Array.from([1.0, 5 / 4, 3 / 2]); // C major triad ratios
 const kc = Math.min(chord.length, ex.keys_capacity());
 f32(ex.keys_ptr(), kc).set(chord.subarray(0, kc));
 ex.set_keys(kc);
-ex.set_params(1.0, 0.25, 150, 220, 0.3, 1.0);
+ex.set_cloud(1.0, 0.25, 150, 220, 0.3, 1.0);
 const withKeysHeld = run(120);
 check('renders cleanly with keys held', withKeysHeld.nonFinite === 0 && withKeysHeld.rms > 1e-4, `rms=${withKeysHeld.rms.toExponential(2)}`);
 ex.set_scale(0); // back to continuous pitch
@@ -128,12 +143,39 @@ function freshInstance() {
     for (let i = 0; i < len; i++) s2[i] = 0.6 * Math.sin((2 * Math.PI * 220 * i) / SR);
     e2.set_sample(len, SR);
     e2.set_mode(1);
-    e2.set_params(1.0, 0.25, 150, 220, 0.3, 1.0);
+    e2.set_cloud(1.0, 0.25, 150, 220, 0.3, 1.0);
     const sc2 = g32(e2.scale_ptr(), sc);
     sc2.set(ratios.subarray(0, sc));
     e2.set_scale(sc);
     return { ex: e2, f32: g32 };
 }
+
+function rmsFrom(instance, blocks) {
+    let sumSq = 0, count = 0;
+    for (let block = 0; block < blocks; block++) {
+        instance.ex.process(BLOCK);
+        const left = instance.f32(instance.ex.out_l_ptr(), BLOCK);
+        const right = instance.f32(instance.ex.out_r_ptr(), BLOCK);
+        for (let frame = 0; frame < BLOCK; frame++) {
+            sumSq += left[frame] * left[frame] + right[frame] * right[frame];
+            count += 2;
+        }
+    }
+    return Math.sqrt(sumSq / count);
+}
+
+console.log('\n[source endpoint]');
+const endpoint = freshInstance();
+const endpointSource = endpoint.f32(endpoint.ex.sample_ptr(), len);
+endpointSource.fill(0);
+const tailStart = len - 12_000;
+for (let frame = tailStart; frame < len - 2; frame++) {
+    endpointSource[frame] = 0.6 * Math.sin((2 * Math.PI * 220 * (frame - tailStart)) / SR);
+}
+endpoint.ex.set_sample(len, SR);
+endpoint.ex.set_cloud((len - 2) / SR, 0, 150, 220, 0.3, 1.0);
+const endpointRms = rmsFrom(endpoint, 30);
+check('focus at the source endpoint renders the final audible region', endpointRms > 1e-4, `rms=${endpointRms.toExponential(2)}`);
 
 const a = freshInstance();
 a.ex.seed(0x9e37_79b9);
@@ -194,7 +236,7 @@ function rmsOut(blocks) {
     }
     return Math.sqrt(sum / n);
 }
-ex.set_params(1.0, 0.25, 150, 260, 0.3, 1.0);
+ex.set_cloud(1.0, 0.25, 150, 260, 0.3, 1.0);
 ex.set_filter(22050, 0); // open
 const rmsOpen = rmsOut(120);
 ex.set_filter(90, 0.1); // cutoff well below the 220 Hz source → should gut it
@@ -296,11 +338,11 @@ check('importance stays finite at N=65536 (edge-bin 0/0 regression)', impFiniteO
 console.log('\n[ABI guards]');
 ex.process(0);
 check('empty process block preserves a finite meter', Number.isFinite(ex.out_level()), `level=${ex.out_level()}`);
-ex.set_params(1, 0.25, 150, Infinity, 0.3, 1);
+ex.set_cloud(1, 0.25, 150, Infinity, 0.3, 1);
 ex.process(BLOCK);
 check('non-finite grain rate is rejected without hanging', Number.isFinite(ex.out_level()));
 ex.set_pitch(Infinity);
-ex.set_params(1, 0.25, 150, 220, 0.3, 1);
+ex.set_cloud(1, 0.25, 150, 220, 0.3, 1);
 const guarded = run(4);
 check('non-finite pitch falls back to finite audio', guarded.nonFinite === 0);
 f32(ex.scale_ptr(), 2).set([NaN, Infinity]);

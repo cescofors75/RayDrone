@@ -1,64 +1,43 @@
-# RayDrone · versión WebAssembly (Rust)
+# Grainray · motor web de RayDrone
 
-Copia de la versión sencilla de RayDrone, pero con el **motor de audio escrito en
-Rust y compilado a WebAssembly**, corriendo dentro de un **AudioWorklet**.
+El estudio y el laboratorio usan el mismo archivo WASM en dos instancias
+independientes. El estudio repone 2.000 candidatos y selecciona 36 voces
+por defecto, con fundidos de transición. El [SDK](SDK.md) también permite
+fijar una tasa de granos por segundo.
 
-## Por qué esta arquitectura
-
-A diferencia de la versión JS (que crea un nodo de Web Audio por grano), aquí el
-motor **mezcla cada muestra** en un bucle Rust en el hilo de audio. Eso elimina de
-raíz los problemas de la versión JS:
-
-- **Sin tope de voces / sin pulsos por inanición** — los granos se mezclan en un
-  buffer propio, no hay `MAX_SIMULTANEOUS`.
-- **Timing perfecto** — sin `setTimeout`; el worklet trabaja muestra a muestra.
-- **Nube continua** — los granos nacen como un flujo (no en *bursts*), así que no
-  hay pulso rítmico audible.
-- **Soft-clip integrado** — saturación suave en Rust, sin distorsión dura.
-
-Es además **sin dependencias**: no usa `wasm-bindgen` ni crates, así que **no
-necesita acceso a crates.io**. Solo `rustc` + el target `wasm32-unknown-unknown`.
+El laboratorio envía solo el fragmento necesario alrededor del foco.
+Las tres escuchas conservan una ganancia común, con pico máximo 0,70 y
+amplificación máxima ×8. En silencio se desactiva la escucha y el CSV
+marca las pendientes indeterminadas como NA.
 
 ## Archivos
 
 | Archivo | Qué es |
 |---|---|
 | `raydrone.rs` | Motor granular en Rust (`no_std`, sin deps). Exporta `set_sample`, `set_params`, `process`, punteros de memoria. |
-| `../core/` | Kernel DSP compartido (`raydrone_core`, `no_std`, sin deps): `clampf`, `soft`, `sample_at`, `win_at`, RNG. **El mismo código que enlaza el VST** — una sola fuente de verdad. |
+| `../core/` | Núcleo compartido con el plugin. El perfil web conserva su interpolación y su generador aleatorio en `browser.rs`. |
 | `processor.js` | `AudioWorkletProcessor` que instancia el wasm y rellena la salida cada bloque. |
 | `lab-worker.js` | Web Worker del Convergence Lab: otra instancia del mismo wasm para medir convergencia sin congelar la UI. |
 | `index.html` | Estudio web con tres flujos: Básico por macros, Medio por tareas y Profesional por inspectores especializados. |
 | `build.sh` | Compila `../core` → `libraydrone_core.rlib` y luego `raydrone.rs` → `raydrone.wasm` (lo enlaza con `--extern`). |
 | `vendor/` | Three.js r185 vendorizado (motor 3D del Nivel 2 de RayRunner) + `three-addons/` (postprocesado: `EffectComposer`/`RenderPass`/`UnrealBloomPass`/`OutputPass`, extraídos del paquete oficial). Sin CDN, offline. El motor de audio sigue sin depender de nada de esto. |
 
-## Compilar
+## Compilar y comprobar
 
-```bash
-cd wasm
-./build.sh
-```
-
-Si es la primera vez y falta el target wasm:
+Desde la raíz de RayDrone, con Rust 1.100.1 y Node 24.
 
 ```bash
 rustup target add wasm32-unknown-unknown
+node wasm/test_all.mjs
+node formal/check.cjs
+cargo test --release --manifest-path core/Cargo.toml
 ```
 
-(Requiere `rustup`. Si no lo tienes: instálalo desde https://rustup.rs — una vez
-añadido el target, la compilación es **offline**, no descarga crates.)
-
-El comando real que ejecuta `build.sh` son dos pasos (ambos con `rustc` crudo,
-sin Cargo ni crates.io): primero el kernel compartido, luego el motor enlazándolo.
-
-```bash
-# 1) kernel DSP compartido (no_std, sin deps) → rlib
-rustc --edition 2021 --target wasm32-unknown-unknown -O -C panic=abort -C lto=fat \
-      --crate-name raydrone_core --crate-type=lib ../core/src/lib.rs -o libraydrone_core.rlib
-# 2) motor → wasm, enlazando el kernel
-rustc --edition 2021 --target wasm32-unknown-unknown -O -C panic=abort -C lto=fat \
-      --extern raydrone_core=libraydrone_core.rlib \
-      --crate-type=cdylib raydrone.rs -o raydrone.wasm
-```
+Para compilar solo el motor, ejecuta `bash wasm/build.sh` o `wasm/build.ps1`.
+Desde un commit limpio genera la web con `python3 tools/export_web.py ../wasm`
+y comprueba el resultado añadiendo `--check`. El destino es el repositorio de
+[publicación](https://github.com/cescofors75/wasm). Solo se copian los archivos
+de la lista del exportador. El manifiesto registra el commit y los SHA-256.
 
 ## Ejecutar
 
