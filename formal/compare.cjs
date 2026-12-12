@@ -1,4 +1,4 @@
-// Optional: node formal/compare.cjs previous.wasm
+// CI uses locked B fingerprints. Pass previous.wasm to compare a second build.
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
 function render(path, mode) {
@@ -23,7 +23,15 @@ function render(path, mode) {
   assert(output.every(Number.isFinite) && output.some(x=>Math.abs(x)>0.01));
   return Buffer.from(output.buffer);
 }
+// Generated from Grainray B at aa8f542. Do not refresh implicitly on build.
+const expected = [
+  'fd83cad71d22483b8e56136a2975f0d7da078a24d91e90ff677629f552e913bd',
+  '251a3a1835c2032fa81c9fc7c3c623cc35ab6847db648243af2d5a7d366582d1',
+  'ce2d743c1a0f46e628eaef0c616e931ac0f7adea5737847a1bf1589e12c34ecc'
+];
 for (const mode of [0,1,2]) {
-  assert(render(process.argv[2], mode).equals(render('wasm/raydrone.wasm',mode)));
+  const pcm = render('wasm/raydrone.wasm',mode);
+  assert.equal(require('node:crypto').createHash('sha256').update(pcm).digest('hex'),expected[mode], 'B mode '+mode);
+  if (process.argv[2]) assert(render(process.argv[2],mode).equals(pcm));
 }
 console.log('Live audio OK: 3 modes, 288000 bit-identical sample values');

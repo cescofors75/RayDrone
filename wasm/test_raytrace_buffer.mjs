@@ -45,4 +45,4 @@ check('same seed → identical render (reproducible)', same);
 check('render is finite', finite);
 
 console.log(`\n${fail === 0 ? '✅ ALL PASSED' : '❌ ' + fail + ' FAILED'}`);
-process.exit(fail === 0 ? 0 : 1);
+process.exitCode = fail === 0 ? 0 : 1;

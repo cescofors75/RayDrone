@@ -168,3 +168,28 @@ fn invalid_note_is_ignored_when_processing() {
     process(&mut plugin, vec![note_on(255), note_off(255), note_on(61)]);
     assert!(plugin.midi_held[61]);
 }
+
+#[test]
+fn empty_block_does_not_drop_midi() {
+    let mut plugin = RayDrone::default();
+    let mut aux = AuxiliaryBuffers { inputs: &mut [], outputs: &mut [] };
+    for bypassed in [false, true] {
+        bypass(&mut plugin, bypassed);
+        let mut context = Context { events: vec![note_on(61), note_on(62), note_off(61)].into() };
+        plugin.process(&mut Buffer::default(), &mut aux, &mut context);
+        assert!(context.events.is_empty());
+        assert!(!plugin.midi_held[61] && plugin.midi_held[62]);
+        plugin.reset();
+    }
+}
+
+#[test]
+fn zero_velocity_note_on_releases_only_its_key() {
+    let mut plugin = RayDrone::default();
+    let mut release = note_on(60);
+    if let NoteEvent::NoteOn { velocity, .. } = &mut release {
+        *velocity = 0.0;
+    }
+    process(&mut plugin, vec![note_on(60), note_on(72), release]);
+    assert!(!plugin.midi_held[60] && plugin.midi_held[72]);
+}

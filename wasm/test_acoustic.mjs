@@ -53,4 +53,4 @@ for (let i = 0; i < a.L.length; i += 97) if (a.L[i] !== b.L[i]) { identical = fa
 check('same seed → identical IR (reproducible)', identical);
 
 console.log(`\n${fail === 0 ? '✅ ALL PASSED' : '❌ ' + fail + ' FAILED'}`);
-process.exit(fail === 0 ? 0 : 1);
+process.exitCode = fail === 0 ? 0 : 1;

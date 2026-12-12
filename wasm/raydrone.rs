@@ -223,7 +223,9 @@ static mut TOP_INDEX: [u16; TOP_K] = [0; TOP_K];
 static mut TOP_ID: [u32; TOP_K] = [0; TOP_K];
 static mut TOP_SCORE: [f32; TOP_K] = [0.0; TOP_K];
 static mut TOP_MASK: [bool; MAX_RAYS] = [false; MAX_RAYS];
-static mut GRID_COUNT: [u16; GRID_BINS] = [0; GRID_BINS];
+static mut GRID_COUNT: [u16; GRID_BINS + 2] = [0; GRID_BINS + 2];
+static mut RAY_BIN: [u8; MAX_RAYS] = [0; MAX_RAYS];
+const _: () = assert!(GRID_BINS <= 256 && MAX_RAYS < u16::MAX as usize);
 static mut TOP_CHANGES: u32 = 0;
 static mut TOP_RETENTION: f32 = 1.0;
 static mut TOP_RETENTION_SUM: f64 = 0.0;
@@ -1130,6 +1132,19 @@ fn lab_s(i: i64) -> f64 {
     }
 }
 
+// Intersect a complete ray with the sample once. Invalid taps are zero,
+// so skipping them preserves both padding and f64 accumulation order.
+#[inline]
+fn lab_accumulate(out: &mut [f64; LAB_D], base: i64, weight: f64) {
+    let source = unsafe { &SAMPLE[..SAMPLE_LEN] };
+    let from = (-base).max(0).min(LAB_D as i64) as usize;
+    let start = base.max(0).min(source.len() as i64) as usize;
+    let count = (LAB_D - from).min(source.len() - start);
+    for (dst, &x) in out[from..from+count].iter_mut().zip(&source[start..start+count]) {
+        *dst += weight * x as f64;
+    }
+}
+
 #[inline]
 fn fract64(x: f64) -> f64 {
     x - (x as i64 as f64) // válido para x >= 0 (aquí siempre)
@@ -1199,9 +1214,7 @@ pub extern "C" fn lab_target(f0: i32, a: i32) {
             let pk = ((a - if k < 0 { -k } else { k }) as f64) * inv_a2;
             if pk > 0.0 {
                 let b = f0 as i64 + k as i64;
-                for n in 0..LAB_D {
-                    LAB_TGT[n] += pk * lab_s(b + n as i64);
-                }
+                lab_accumulate(&mut LAB_TGT, b, pk);
             }
             k += 1;
         }
@@ -1303,25 +1316,13 @@ pub extern "C" fn lab_estimate(f0: i32, a: i32, n_rays: u32, method: u32, sd: u3
                 let k = idx as i32 - a;
                 let wi = (LAB_PM[idx] / qm) as f64;
                 let b = f0 as i64 + k as i64;
-                for m in 0..LAB_D {
-                    LAB_EST[m] += wi * lab_s(b + m as i64);
-                }
-            }
-            let inv = 1.0 / (n as f64);
-            for m in 0..LAB_D {
-                LAB_EST[m] *= inv * (LAB_WIN[m] as f64);
+                lab_accumulate(&mut LAB_EST, b, wi);
             }
         } else if method == 4 {
             for _ in 0..n {
                 let idx = lab_cum_search((2 * a + 1) as usize, raydrone_core::rng01(&mut RNG));
                 let b = f0 as i64 + idx as i64 - a as i64;
-                for m in 0..LAB_D {
-                    LAB_EST[m] += lab_s(b + m as i64);
-                }
-            }
-            let inv = 1.0 / (n as f64);
-            for m in 0..LAB_D {
-                LAB_EST[m] *= inv * (LAB_WIN[m] as f64);
+                lab_accumulate(&mut LAB_EST, b, 1.0);
             }
         } else {
             for i in 0..n {
@@ -1334,14 +1335,12 @@ pub extern "C" fn lab_estimate(f0: i32, a: i32, n_rays: u32, method: u32, sd: u3
                 };
                 let k = lab_offset(u, a);
                 let b = f0 as i64 + k;
-                for m in 0..LAB_D {
-                    LAB_EST[m] += lab_s(b + m as i64);
-                }
+                lab_accumulate(&mut LAB_EST, b, 1.0);
             }
-            let inv = 1.0 / (n as f64);
-            for m in 0..LAB_D {
-                LAB_EST[m] *= inv * (LAB_WIN[m] as f64);
-            }
+        }
+        let inv = 1.0 / (n as f64);
+        for m in 0..LAB_D {
+            LAB_EST[m] *= inv * (LAB_WIN[m] as f64);
         }
     }
 }
@@ -1662,22 +1661,22 @@ fn select_top36() {
         let old = TOP_ID;
         let old_count = TOP_COUNT;
         for k in 0..MIX_COUNT { VOICES[MIX_INDEX[k] as usize].mix_target = 0.0; }
-        for b in 0..GRID_BINS { GRID_COUNT[b] = 0; }
+        GRID_COUNT.fill(0);
         let span = (SAMPLE_LEN.saturating_sub(1) as f32).max(1.0);
         for k in 0..NACTIVE {
             let i = ACTIVE[k] as usize;
             let b = (((VOICES[i].pos / span) * GRID_BINS as f32) as usize).min(GRID_BINS - 1);
-            GRID_COUNT[b] = GRID_COUNT[b].saturating_add(1);
+            RAY_BIN[k] = b as u8;
+            GRID_COUNT[b + 1] += 1;
         }
         TOP_COUNT = 0;
         for k in 0..NACTIVE {
             let i = ACTIVE[k] as usize;
             let v = VOICES[i];
             let ph = clampf(v.age * v.inv_dur, 0.0, 1.0);
-            let b = (((v.pos / span) * GRID_BINS as f32) as usize).min(GRID_BINS - 1);
-            let local = GRID_COUNT[b] as f32
-                + if b > 0 { GRID_COUNT[b - 1] as f32 * 0.5 } else { 0.0 }
-                + if b + 1 < GRID_BINS { GRID_COUNT[b + 1] as f32 * 0.5 } else { 0.0 };
+            let b = RAY_BIN[k] as usize;
+            let local = GRID_COUNT[b + 1] as f32
+                + 0.5 * (GRID_COUNT[b] + GRID_COUNT[b + 2]) as f32;
             let energy = live_rms(v.pos);
             let envelope = core_win_at(&WINDOW, ph);
             // La inercia introduce histeresis barata: conservar un candidato
@@ -1934,6 +1933,7 @@ pub extern "C" fn process(frames: usize) {
             select_top36();
             if RAY_UPDATE_ACC >= update_frames { RAY_UPDATE_ACC -= update_frames; }
         }
+        let fade_step = 1.0 / (CROSSFADE_S * OUTPUT_SR).max(1.0);
         for f in 0..n {
             MOD_PHASE += MOD_RATE / OUTPUT_SR;
             if MOD_PHASE >= 1.0 { MOD_PHASE -= 1.0; }
@@ -1970,7 +1970,6 @@ pub extern "C" fn process(frames: usize) {
                 if !VOICES[i].active { k += 1; continue; }
                 let ph = VOICES[i].age * VOICES[i].inv_dur;
                 if ph < 1.0 {
-                    let fade_step = 1.0 / (CROSSFADE_S * OUTPUT_SR).max(1.0);
                     if VOICES[i].mix_gain < VOICES[i].mix_target {
                         VOICES[i].mix_gain = (VOICES[i].mix_gain + fade_step).min(VOICES[i].mix_target);
                     } else if VOICES[i].mix_gain > VOICES[i].mix_target {

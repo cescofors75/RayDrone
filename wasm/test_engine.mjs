@@ -363,4 +363,4 @@ const allGuarded = run(8);
 check('all floating-point ABI setters reject non-finite values', allGuarded.nonFinite === 0);
 
 console.log(`\n${failures === 0 ? '✅ ALL PASSED' : '❌ ' + failures + ' CHECK(S) FAILED'}`);
-process.exit(failures === 0 ? 0 : 1);
+process.exitCode = failures === 0 ? 0 : 1;

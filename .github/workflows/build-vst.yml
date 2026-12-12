@@ -1,13 +1,8 @@
 name: Build VST plugin
 
-# Compiles the RayDrone VST3 + CLAP plugin for Windows, macOS and Linux.
-#   - Push a tag `vX.Y.Z`  → builds all three and attaches the zips to a public Release.
-#   - "Run workflow" / push to master → uploads the builds as downloadable artifacts.
+# Called by CI for PRs, master and release tags. Also available manually.
 on:
-  push:
-    branches: [master]
-    tags: ['v*']
-  pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -85,27 +80,13 @@ jobs:
             7z a "$OUT" RayDrone.vst3 RayDrone.clap LICENSE COPYING THIRD_PARTY.md SOURCE.txt Cargo.lock SHA256SUMS
           fi
 
+      - name: Verify packaged binaries, version, commit and hashes
+        shell: bash
+        run: python ../../tools/check_package.py "$GITHUB_WORKSPACE/raydrone-${{ matrix.name }}.zip"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           if-no-files-found: error
           name: raydrone-${{ matrix.name }}
           path: raydrone-${{ matrix.name }}.zip
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: raydrone-*
-          merge-multiple: true
-      - run: sha256sum raydrone-*.zip > plugins.sha256
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            raydrone-*.zip
-            plugins.sha256

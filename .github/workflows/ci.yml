@@ -10,8 +10,12 @@ permissions:
   contents: read
 
 jobs:
+  plugins:
+    uses: ./.github/workflows/build-vst.yml
+
   build:
-    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -28,6 +32,23 @@ jobs:
 
       - name: Test Convergence Lab
         run: node formal/check.cjs
+
+      - name: Compare all three B reference renders
+        run: node formal/compare.cjs
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check real AudioWorklet, stereo recording and Lab CSV
+        run: |
+          python -m pip install playwright==1.56.0
+          if command -v google-chrome >/dev/null; then
+            export CHROMIUM_BIN="$(command -v google-chrome)"
+            "$CHROMIUM_BIN" --version
+          else
+            python -m playwright install --with-deps chromium --only-shell
+          fi
+          python tools/check_studio.py
 
       - name: Check JS syntax
         run: |
@@ -63,21 +84,44 @@ jobs:
           lake env lean -DwarningAsError=true RayDrone.lean
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, lean]
+    # Only an explicit release merge on master or a matching version tag.
+    if: >-
+      github.event_name == 'push' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, '[release] ')))
+    needs: [build, lean, plugins]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
-          name: raydrone-wasm
-      - run: sha256sum raydrone.wasm > raydrone.wasm.sha256
-
-      - name: Create release with compiled wasm
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            raydrone.wasm
-            raydrone.wasm.sha256
-          generate_release_notes: true
+          pattern: raydrone-*
+          merge-multiple: true
+          path: dist
+      - name: Check all four assets from this commit
+        run: |
+          python tools/check_package.py dist/raydrone-{windows,macos,linux}.zip
+          node -e "new WebAssembly.Module(require('fs').readFileSync('dist/raydrone.wasm'))"
+          cd dist
+          sha256sum raydrone-{windows,macos,linux}.zip raydrone.wasm > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Publish once, after all checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("wasm/vst/Cargo.toml","rb"))["package"]["version"])')
+          tag="v$version"
+          test -s "releases/$tag.md"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test "$GITHUB_REF_NAME" = "$tag"
+          else
+            git log -1 --format=%s | grep -Fx "[release] RayDrone $tag"
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "RayDrone $tag" --notes-file "releases/$tag.md" dist/*
