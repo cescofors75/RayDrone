@@ -8,9 +8,10 @@ core_tmp=.build/libraydrone_core.tmp.rlib
 wasm_tmp=.build/raydrone.tmp.wasm
 trap 'rm -f "$core_tmp" "$wasm_tmp"' EXIT
 
-# El target de wasm hace falta una sola vez. Si ya está, esta línea no hace nada.
-# (Necesita rustup; si lo instalaste con rustup, descargará el std de wasm offline-friendly.)
-rustup target add wasm32-unknown-unknown 2>/dev/null || true
+# No red ni cambios del toolchain en una compilación ya aprovisionada.
+if ! compgen -G "$(rustc --print target-libdir --target wasm32-unknown-unknown)/libcore-*.rlib" >/dev/null; then
+    rustup target add wasm32-unknown-unknown
+fi
 
 # 1) Kernel DSP compartido con el VST (no_std, sin deps) → rlib. Se compila con
 #    el mismo rustc crudo, así que seguimos sin Cargo ni crates.io.
