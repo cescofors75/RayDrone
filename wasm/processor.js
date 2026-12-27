@@ -20,6 +20,12 @@ class RayDroneProcessor extends AudioWorkletProcessor {
         this.cacheTelemetryViews();
         this.ex.set_output_sample_rate(sampleRate);
         this.ready = false;
+        // Pulso opts in to a post-effects transport fade. Other clients keep
+        // their existing delay tails when they stop spawning grains.
+        this.transportGain = 1;
+        this.transportTarget = 1;
+        this.attackStep = 1 / (0.005 * sampleRate);
+        this.releaseStep = 1 / (0.050 * sampleRate);
         this.ex.seed(0x9e3779b9);
         this.lastW = 0;
         this.rayOff = [];
@@ -111,6 +117,7 @@ class RayDroneProcessor extends AudioWorkletProcessor {
                 this.port.postMessage({ type: 'windowinfo', used: len, total: d.data.length, expected: cap });
             }
         } else if (d.type === 'params') {
+            if (typeof d.playing === 'boolean') this.transportTarget = d.playing ? 1 : 0;
             const apply = d.cloud === true ? ex.set_cloud : ex.set_params;
             apply(d.focus, d.aperture, d.grainMs, d.grainRate, d.gain, d.master);
         } else if (d.type === 'direct') {
@@ -217,6 +224,16 @@ class RayDroneProcessor extends AudioWorkletProcessor {
                 out[0].set(this.outLView, offset);
                 if (out[1]) out[1].set(this.outRView, offset);
             }
+            // The audible output and the WAV recorder use the same release.
+            if (this.transportGain !== 1 || this.transportTarget !== 1) {
+                for (let i = 0; i < frames; i++) {
+                    this.transportGain = this.transportTarget
+                        ? Math.min(1, this.transportGain + this.attackStep)
+                        : Math.max(0, this.transportGain - this.releaseStep);
+                    out[0][i] *= this.transportGain;
+                    if (out[1]) out[1][i] *= this.transportGain;
+                }
+            }
             if (this.now) this.cpuAcc += this.now() - t0;
             this.intervalFrames += frames;
             if (this.recOn) this.recordBlock(out[0], out[1] || out[0]);
@@ -240,7 +257,7 @@ class RayDroneProcessor extends AudioWorkletProcessor {
 
             if (++this.blockCount >= 16) {
                 this.blockCount = 0;
-                const level = this.ex.out_level();
+                const level = this.ex.out_level() * this.transportGain;
                 // ── Diagnóstico ──
                 const interval = this.intervalFrames / sampleRate;
                 const cpu = this.now ? this.cpuAcc / (interval * 1000) * 100 : -1;

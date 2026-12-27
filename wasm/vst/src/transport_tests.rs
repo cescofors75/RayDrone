@@ -68,12 +68,12 @@ fn note_off(note: u8) -> NoteEvent<()> {
 fn bypass_preserves_audio_but_consumes_note_off() {
     let mut plugin = RayDrone::default();
     process(&mut plugin, vec![note_on(60)]);
-    assert!(plugin.midi_held[60]);
+    assert_ne!(plugin.midi_held[60], 0);
     bypass(&mut plugin, true);
     assert_eq!(process(&mut plugin, vec![note_off(60)]), [0.25; 8]);
     bypass(&mut plugin, false);
     process(&mut plugin, vec![]);
-    assert!(!plugin.midi_held[60]);
+    assert_eq!(plugin.midi_held[60], 0);
 }
 #[test]
 fn bypass_consumes_all_events_including_choke_and_invalid_note() {
@@ -94,7 +94,7 @@ fn bypass_consumes_all_events_including_choke_and_invalid_note() {
             note_off(64),
         ],
     );
-    assert!(plugin.midi_held.iter().all(|held| !held));
+    assert!(plugin.midi_held.iter().all(|&mask| mask == 0));
 }
 #[test]
 fn host_reset_clears_midi_mask_before_next_block() {
@@ -102,7 +102,7 @@ fn host_reset_clears_midi_mask_before_next_block() {
     process(&mut plugin, vec![note_on(60)]);
     plugin.reset();
     process(&mut plugin, vec![]);
-    assert!(plugin.midi_held.iter().all(|held| !held));
+    assert!(plugin.midi_held.iter().all(|&mask| mask == 0));
 }
 
 struct TestInit;
@@ -166,7 +166,7 @@ fn float_wav_with_one_nonfinite_sample() {
 fn invalid_note_is_ignored_when_processing() {
     let mut plugin = RayDrone::default();
     process(&mut plugin, vec![note_on(255), note_off(255), note_on(61)]);
-    assert!(plugin.midi_held[61]);
+    assert_ne!(plugin.midi_held[61], 0);
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn empty_block_does_not_drop_midi() {
         let mut context = Context { events: vec![note_on(61), note_on(62), note_off(61)].into() };
         plugin.process(&mut Buffer::default(), &mut aux, &mut context);
         assert!(context.events.is_empty());
-        assert!(!plugin.midi_held[61] && plugin.midi_held[62]);
+        assert!(plugin.midi_held[61] == 0 && plugin.midi_held[62] != 0);
         plugin.reset();
     }
 }
@@ -191,5 +191,26 @@ fn zero_velocity_note_on_releases_only_its_key() {
         *velocity = 0.0;
     }
     process(&mut plugin, vec![note_on(60), note_on(72), release]);
-    assert!(!plugin.midi_held[60] && plugin.midi_held[72]);
+    assert!(plugin.midi_held[60] == 0 && plugin.midi_held[72] != 0);
+}
+
+#[test]
+fn same_pitch_on_different_channels_survives_note_off_choke_and_velocity_zero() {
+    let mut plugin = RayDrone::default();
+    let on = |channel, velocity| NoteEvent::NoteOn {
+        timing: 0, voice_id: None, channel, note: 67, velocity,
+    };
+    for off in [
+        note_off(67),
+        NoteEvent::Choke { timing: 4, voice_id: None, channel: 0, note: 67 },
+        on(0, 0.0),
+    ] {
+        process(&mut plugin, vec![on(0, 1.0), on(15, 1.0), on(16, 1.0), off]);
+        assert_eq!(plugin.midi_held[67], 1 << 15);
+        process(&mut plugin, vec![on(15, 0.0)]);
+        assert_eq!(plugin.midi_held[67], 0);
+    }
+    process(&mut plugin, vec![on(15, 1.0), on(1, 1.0)]);
+    plugin.reset();
+    assert_eq!(plugin.midi_held[67], 0);
 }

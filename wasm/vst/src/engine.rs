@@ -3,18 +3,18 @@
 use std::f32::consts::PI;
 use raydrone_core::{clean_audio, selector::{self, GRID, HOP, TOP}};
 use raydrone_core::{
-    clampf, music::semitone_ratio, sample_at, soft, sqrtf, tri_inv, win_at, DcBlocker, Reverb,
+    clampf, music::semitone_ratio, sample_at_f64, soft, sqrtf, tri_inv, win_at, DcBlocker, Reverb,
 };
 
 #[inline]
-fn sample_at_wrapped(sample: &[f32], pos: f32) -> f32 {
+fn sample_at_wrapped(sample: &[f32], pos: f64) -> f32 {
     let len = sample.len();
     if len < 4 || !pos.is_finite() {
         return 0.0;
     }
     let floor = pos.floor();
     let base = floor as usize % len;
-    let frac = pos - floor;
+    let frac = (pos - floor) as f32;
     let s0 = sample[(base + len - 1) % len];
     let s1 = sample[base];
     let s2 = sample[(base + 1) % len];
@@ -55,7 +55,7 @@ struct Voice {
     id: u32,
     selected: bool,
     mix: f32,
-    pos: f32,
+    pos: f64,
     age: f32,
     inv_dur: f32,
     gain: f32,
@@ -419,10 +419,10 @@ impl Engine {
         self.active[best]
     }
 
-    fn place(&mut self, pos: f32, depth: u32) {
+    fn place(&mut self, pos: f64, depth: u32) -> f64 {
         let dur_samp = GRAIN_DUR * self.host_sr;
         if dur_samp < 1.0 {
-            return;
+            return pos;
         }
         let detune = 1.0 + (self.rng01() - 0.5) * DETUNE;
         // Read speed: sample-rate ratio keeps pitch correct across host SR.
@@ -436,6 +436,22 @@ impl Engine {
             self.key_ratios[idx.min(self.key_ratios.len() - 1)]
         };
         let step = key * oct * (self.samp_sr / self.host_sr) * detune;
+        // File playback needs two look-ahead samples for cubic interpolation.
+        // Reserve the entire pitched grain, including bounces. Live capture wraps.
+        let (pos, dur_samp) = if self.live {
+            (pos, dur_samp)
+        } else {
+            let last = self.sample.len().saturating_sub(3) as f64;
+            let speed = step as f64;
+            let full = (dur_samp.ceil() - 1.0) as f64 * speed;
+            // A file shorter than one grain must still be scannable. Keep
+            // the requested focus where possible and fit a shorter Hann
+            // window, reserving at least 5 ms (or the entire tiny file).
+            let reserve = if full <= last { full } else { 0.005 * self.host_sr as f64 * speed };
+            let start = pos.clamp(0.0, (last - reserve).max(0.0));
+            let available = ((last - start) / speed).floor() as f32 + 1.0;
+            (start, dur_samp.min(available))
+        };
         let pan = (self.rng01() * 2.0 - 1.0) * WIDTH;
         let panl = sqrtf((1.0 - pan) * 0.5); // equal-power (shared sqrt → matches WASM)
         let panr = sqrtf((1.0 + pan) * 0.5);
@@ -454,6 +470,7 @@ impl Engine {
             panr,
             depth,
         };
+        pos
     }
 
     fn spawn(&mut self) {
@@ -479,16 +496,15 @@ impl Engine {
             relative_pos
         };
 
-        // Log for the visualizer.
+        let start = self.place(pos as f64, self.bounces);
+        // Log the actual start after reserving the file tail.
         if span > 0.0 {
             self.viz_focus = clampf(eff_focus / span, 0.0, 1.0);
             self.viz_ap = clampf(eff_ap / span, 0.0, 1.0);
         }
         let w = self.vlog_w % VLOG;
-        self.vlog_pos[w] = if maxp > 0.0 { pos / maxp } else { 0.5 };
+        self.vlog_pos[w] = if maxp > 0.0 { start as f32 / maxp } else { 0.5 };
         self.vlog_w = self.vlog_w.wrapping_add(1);
-
-        self.place(pos, self.bounces);
     }
 
     // Lazy, bounded cache avoids scanning or allocating a whole scene on
@@ -521,7 +537,7 @@ impl Engine {
         }
         let span = (self.sample.len() - 1) as f32;
         // Pad both ends with zero-count neighbors.
-        let bin = |pos: f32| 1 + ((pos / span * GRID as f32) as usize).min(GRID - 1);
+        let bin = |pos: f64| 1 + ((pos as f32 / span * GRID as f32) as usize).min(GRID - 1);
         let mut counts = [0u16; GRID + 2];
         for &i in &self.active[..self.nactive] {
             counts[bin(self.voices[i].pos)] += 1;
@@ -533,7 +549,7 @@ impl Engine {
             let b = bin(v.pos);
             let local = counts[b] as f32 + 0.5 * (counts[b - 1] + counts[b + 1]) as f32;
             let envelope = win_at(&self.window, (v.age * v.inv_dur).min(1.0));
-            let score = selector::score(v.id, self.local_rms(v.pos), envelope, local,
+            let score = selector::score(v.id, self.local_rms(v.pos as f32), envelope, local,
                 v.selected, selector::INERTIA);
             self.ranking.push((i, score));
             self.voices[i].selected = false;
@@ -584,12 +600,12 @@ impl Engine {
                 // probability = reflection coefficient, relaunching a child grain
                 // near where it landed. The decaying chain is the Neumann tail.
                 if depth > 0 && self.rng01() < self.refl {
-                    let maxp = (self.sample.len().max(2) - 2) as f32;
                     let jitter = (self.rng01() - 0.5) * 0.1 * self.samp_sr;
+                    let landing = endpos + jitter as f64;
                     let cpos = if self.live {
-                        (endpos + jitter).rem_euclid(self.sample.len() as f32)
+                        landing.rem_euclid(self.sample.len() as f64)
                     } else {
-                        clampf(endpos + jitter, 0.0, maxp)
+                        landing
                     };
                     self.place(cpos, depth - 1);
                 }
@@ -605,16 +621,16 @@ impl Engine {
                 let raw = if self.live {
                     sample_at_wrapped(&self.sample, v.pos)
                 } else {
-                    sample_at(&self.sample, v.pos)
+                    sample_at_f64(&self.sample, v.pos)
                 };
                 let s = clean_audio(raw) * win_at(&self.window, ph) * v.gain * v.mix;
                 accl += s * v.panl;
                 accr += s * v.panr;
             }
             // Unselected candidates keep advancing, including their bounces.
-            self.voices[i].pos += self.voices[i].step;
-            if self.live && self.voices[i].pos >= self.sample.len() as f32 {
-                self.voices[i].pos -= self.sample.len() as f32;
+            v.pos += v.step as f64;
+            if self.live && v.pos >= self.sample.len() as f64 {
+                v.pos %= self.sample.len() as f64;
             }
             self.voices[i].age += 1.0;
             k += 1;
@@ -758,6 +774,47 @@ mod tests {
         (0..n)
             .map(|i| (2.0 * PI * freq * i as f32 / sr).sin())
             .collect()
+    }
+
+    #[test]
+    fn file_end_preserves_the_window_even_at_high_pitch_and_mismatched_rates() {
+        let mut e = Engine::new(48000.0);
+        let _ = e.load(sine_scene(192000, 220.0, 96000.0), 96000.0);
+        e.set_master(0.5);
+        e.set_focus(1.0);
+        e.set_aperture_ms(1.0);
+        e.set_density(400.0);
+        e.set_reverb(0.0);
+        e.set_feedback(0.0);
+        e.set_octave(1.0);
+        let mut energy = 0.0;
+        for _ in 0..48000 {
+            let (l, r) = e.tick();
+            energy += l * l + r * r;
+        }
+        assert!(energy / 96000.0 > 1e-5);
+        for &i in &e.active[..e.nactive] {
+            let v = e.voices[i];
+            assert!(v.pos <= e.sample.len() as f64 + v.step as f64);
+        }
+    }
+
+    #[test]
+    fn live_grains_can_wrap_and_long_file_grains_keep_fractional_steps() {
+        let mut e = Engine::new(48000.0);
+        let _ = e.begin_live_capture(vec![0.0; 48000], 48000.0);
+        assert_eq!(e.place(47999.5, 0), 47999.5);
+        let _ = e.load(vec![0.0; 4_900_000], 48000.0);
+        let mut keys = [false; 128];
+        keys[36] = true;
+        e.set_keys(&keys, 60);
+        let start = e.place(4_800_000.0, 0);
+        let slot = e.active[0];
+        let step = e.voices[slot].step as f64;
+        for _ in 0..128 {
+            e.tick();
+        }
+        assert!((e.voices[slot].pos - start - 128.0 * step).abs() < 1e-6);
     }
 
     #[test]

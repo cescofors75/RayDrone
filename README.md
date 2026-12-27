@@ -4,8 +4,8 @@
 
 RayDrone is the source repository for the plugin and Grainray. The two
 renderers share the B selector, music tables and DSP primitives in `core/`.
-Browser-specific interpolation, random stream and gain preserve the published
-web sound. The [deployment repository](https://github.com/cescofors75/wasm)
+Both engines keep fractional read positions in 64 bits. The browser uses its
+own interpolation, random stream and gain. See the [0.3.1 audio changes](releases/v0.3.1.md). The [deployment repository](https://github.com/cescofors75/wasm)
 is generated with [the web exporter](tools/export_web.py).
 
 > **A new methodology for audio rendering: applying the stochastic ray tracing paradigm to the time domain of an audio buffer.**

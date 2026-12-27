@@ -78,8 +78,8 @@ pub struct RayDrone {
     sample_name: Arc<Mutex<String>>,
     /// Live state for the ray visualizer.
     viz: Viz,
-    /// Notes currently held via incoming MIDI (persists across blocks).
-    midi_held: [bool; 128],
+    /// One bit per MIDI channel for each pitch. The UI has its own mask.
+    midi_held: [u16; 128],
     /// Notes currently pressed on the on-screen piano (shared with the editor).
     keys: Arc<Mutex<[bool; 128]>>,
     /// Host sample rate, mirrored here so the GUI thread can size a live-capture
@@ -145,7 +145,7 @@ impl Default for RayDrone {
             pending: Arc::new(Mutex::new(None)),
             sample_name: Arc::new(Mutex::new("(no sample)".to_string())),
             viz: Arc::new(Mutex::new(VizState::default())),
-            midi_held: [false; 128],
+            midi_held: [0; 128],
             keys: Arc::new(Mutex::new([false; 128])),
             host_sr: Arc::new(AtomicU32::new(44100.0f32.to_bits())),
             // Scene changes are a rare, user-paced event and `draw_ui` drains
@@ -241,18 +241,24 @@ impl Default for RayDroneParams {
 
 impl RayDrone {
     fn handle_note(&mut self, event: NoteEvent<()>) {
-        let (note, held) = match event {
-            NoteEvent::NoteOn { note, velocity, .. } => (note, velocity > 0.0),
-            NoteEvent::NoteOff { note, .. } | NoteEvent::Choke { note, .. } => (note, false),
+        let (note, channel, held) = match event {
+            NoteEvent::NoteOn { note, channel, velocity, .. } => (note, channel, velocity > 0.0),
+            NoteEvent::NoteOff { note, channel, .. }
+            | NoteEvent::Choke { note, channel, .. } => (note, channel, false),
             _ => return,
         };
-        if let Some(state) = self.midi_held.get_mut(note as usize) {
-            *state = held;
+        let Some(bit) = 1u16.checked_shl(channel.into()) else { return };
+        if let Some(mask) = self.midi_held.get_mut(note as usize) {
+            if held {
+                *mask |= bit;
+            } else {
+                *mask &= !bit;
+            }
         }
     }
 
     fn update_keys(&mut self) {
-        let mut held = self.midi_held;
+        let mut held = self.midi_held.map(|mask| mask != 0);
         if let Ok(keys) = self.keys.try_lock() {
             for (note, key) in held.iter_mut().zip(keys.iter()) {
                 *note |= *key;
@@ -386,7 +392,7 @@ impl Plugin for RayDrone {
     }
 
     fn reset(&mut self) {
-        self.midi_held.fill(false);
+        self.midi_held.fill(0);
         self.engine.reset();
     }
 
