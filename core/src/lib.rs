@@ -106,6 +106,12 @@ pub fn rng01(state: &mut u32) -> f32 {
 /// speed != 1 (octave, detune, host/sample SR mismatch). Returns 0 out of range.
 #[inline]
 pub fn sample_at(sample: &[f32], pos: f32) -> f32 {
+    sample_at_f64(sample, pos as f64)
+}
+
+/// Retain the fractional offset even when the file index needs 23 or more bits.
+#[inline]
+pub fn sample_at_f64(sample: &[f32], pos: f64) -> f32 {
     let len = sample.len();
     if len < 4 || !pos.is_finite() || pos < 0.0 {
         return 0.0;
@@ -114,7 +120,7 @@ pub fn sample_at(sample: &[f32], pos: f32) -> f32 {
     if i.checked_add(2).map_or(true, |end| end >= len) {
         return 0.0;
     }
-    let frac = pos - (i as f32);
+    let frac = (pos - i as f64) as f32;
     let s0 = if i >= 1 { sample[i - 1] } else { sample[i] };
     let s1 = sample[i];
     let s2 = sample[i + 1];
@@ -461,6 +467,18 @@ mod tests {
             let x = rng01(&mut a);
             assert_eq!(x, rng01(&mut b)); // same seed → same stream
             assert!((0.0..1.0).contains(&x));
+        }
+    }
+
+    #[test]
+    fn fractional_read_survives_large_file_indices() {
+        let i = 1 << 22;
+        let mut sample = vec![0.0; i + 4];
+        sample[i - 1..=i + 2].copy_from_slice(&[-0.25, 0.0, 0.25, 0.5]);
+        for read in [sample_at_f64, browser::sample_at_f64] {
+            assert_eq!(read(&sample, i as f64 + 0.25), 0.0625);
+            assert_eq!(read(&sample, i as f64 + 0.75), 0.1875);
+            assert_eq!(read(&sample, f64::NAN), 0.0);
         }
     }
 

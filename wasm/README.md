@@ -39,6 +39,11 @@ y comprueba el resultado añadiendo `--check`. El destino es el repositorio de
 [publicación](https://github.com/cescofors75/wasm). Solo se copian los archivos
 de la lista del exportador. El manifiesto registra el commit y los SHA-256.
 
+Para actualizar la rama de Pulso 2027, usa `python3 tools/export_web.py ../wasm --pulso`
+y repite el comando con `--check`. Ese perfil conserva la interfaz de Pulso, valida
+sus cuatro archivos y coteja los doce compartidos con la compilación local.
+El exportador rechaza una escritura de Grainray sobre una copia de Pulso.
+
 ## Ejecutar
 
 Los AudioWorklets y la carga del `.wasm` necesitan servirse por **HTTP** (no vale

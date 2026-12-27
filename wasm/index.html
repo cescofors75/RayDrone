@@ -2059,7 +2059,7 @@ FORM: Data-Sublime Instrument, full-width bench staging, concept seed daab2fb5.
         if (!labCurves) return;
         const Ns = labCurves.Ns;
         let csv = `# RayDrone Convergence Lab\n`;
-        csv += `# aperture_ms=${(labA / sampleRate * 1000).toFixed(1)}, grain=${LAB_GRAIN}, trials=${LAB_TRIALS}, focus_s=${(labF0 / sampleRate).toFixed(3)}, sr=${sampleRate}, impl=wasm-engine, revision=0.3.0, sampler=discrete-v2, metric=pooled-rmse, seed=0x${LAB_SEED.toString(16)}\n`;
+        csv += `# aperture_ms=${(labA / sampleRate * 1000).toFixed(1)}, grain=${LAB_GRAIN}, trials=${LAB_TRIALS}, focus_s=${(labF0 / sampleRate).toFixed(3)}, sr=${sampleRate}, impl=wasm-engine, revision=0.3.1, sampler=discrete-v2, metric=pooled-rmse, seed=0x${LAB_SEED.toString(16)}\n`;
         csv += `# slopes: ${LAB_SERIES.map((s) => `${s.k}=${labFitSlope(Ns, labCurves[s.k])?.toFixed(4) ?? 'NA'}`).join(', ')}\n`;
         csv += 'N,' + LAB_SERIES.map((s) => s.k).join(',') + '\n';
         for (let i = 0; i < Ns.length; i++) {

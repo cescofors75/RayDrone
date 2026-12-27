@@ -58,14 +58,20 @@ pub fn rng01(state: &mut u32) -> f32 {
 
 #[inline]
 pub fn sample_at(sample: &[f32], position: f32) -> f32 {
+    sample_at_f64(sample, position as f64)
+}
+
+/// Split the cursor before converting to the f32 DSP domain.
+#[inline]
+pub fn sample_at_f64(sample: &[f32], position: f64) -> f32 {
     if sample.len() < 4 || !position.is_finite() {
         return 0.0;
     }
 
-    let maximum_position = (sample.len() - 2) as f32;
-    let bounded_position = clampf(position, 0.0, maximum_position);
+    let maximum_position = (sample.len() - 2) as f64;
+    let bounded_position = position.clamp(0.0, maximum_position);
     let base = bounded_position as usize;
-    let fraction = bounded_position - base as f32;
+    let fraction = (bounded_position - base as f64) as f32;
     let previous = sample[base.saturating_sub(1)];
     let current = sample[base];
     let next = sample[(base + 1).min(sample.len() - 1)];

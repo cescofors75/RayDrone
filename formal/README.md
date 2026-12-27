@@ -44,6 +44,13 @@ node formal/check.cjs
 Las pruebas compilan los scripts de ambas páginas y ejecutan el estimador
 clásico de JavaScript, el módulo WASM y el Worker. Incluyen impulsos, extremos de la CDF, repetición con semilla fija
 y comparación del RMS agrupado. Para probar solo las páginas se puede pasar
-`--js-only`. Para comparar el audio en vivo con otro binario compilado con
-la misma versión y opciones de Rust, ejecutar
-`node formal/compare.cjs ruta/al/anterior.wasm`.
+`--js-only`. Para comprobar las tres referencias de audio de 0.3.1, ejecutar
+`node formal/compare.cjs`. Un argumento adicional con la ruta del WASM de
+distribución exige una salida idéntica en los tres modos.
+
+Para el contraste histórico, `node formal/compare.cjs --baseline-030 ruta/a/0.3.0.wasm`
+valida cada versión frente a sus propias huellas y muestra la diferencia de nivel.
+El cursor de 64 bits corrige la velocidad de lectura y cambia la fase de los granos.
+Con la misma señal de prueba y semilla, el nivel RMS cambia −0,014 dB en aleatorio,
++1,448 dB en QMC y +0,012 dB en estratificado. Son diferencias de esta prueba
+de un segundo. Las demás escenas pueden variar de otra forma.

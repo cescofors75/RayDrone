@@ -7,7 +7,7 @@
 // enlaza vía `--extern raydrone_core=...` — ver build.sh. No toca crates.io.
 use raydrone_core::{
     clampf, filter::Filter, selector::{self, GRID as GRID_BINS, HOP as POWER_HOP, TOP as TOP_K},
-    browser::{sample_at as core_sample_at, soft, sqrtf, tri_inv, win_at as core_win_at, DcBlocker},
+    browser::{sample_at_f64 as core_sample_at, soft, sqrtf, tri_inv, win_at as core_win_at, DcBlocker},
 };
 
 use core::panic::PanicInfo;
@@ -42,7 +42,38 @@ static mut APERTURE: f32 = 0.1;
 static mut GRAIN_DUR: f32 = 0.15;
 static mut GRAIN_RATE: f32 = 200.0;
 static mut GAIN: f32 = 0.3;
+// Set the initial gain before the first block. Subsequent changes share a
+// 5 ms ramp across blocks, regardless of repeated UI/automation messages.
 static mut MASTER: f32 = 1.0;
+static mut MASTER_TARGET: f32 = 1.0;
+static mut MASTER_STEP: f32 = 0.0;
+static mut MASTER_REMAINING: u32 = 0;
+static mut MASTER_STARTED: bool = false;
+
+fn set_master(target: f32) {
+    unsafe {
+        if !MASTER_STARTED {
+            MASTER = target;
+            MASTER_TARGET = target;
+            MASTER_REMAINING = 0;
+        } else if target != MASTER_TARGET {
+            MASTER_TARGET = target;
+            MASTER_REMAINING = (0.005 * OUTPUT_SR) as u32;
+            MASTER_STEP = (target - MASTER) / MASTER_REMAINING as f32;
+        }
+    }
+}
+
+#[inline]
+fn next_master() -> f32 {
+    unsafe {
+        if MASTER_REMAINING != 0 {
+            MASTER_REMAINING -= 1;
+            MASTER = if MASTER_REMAINING == 0 { MASTER_TARGET } else { MASTER + MASTER_STEP };
+        }
+        MASTER
+    }
+}
 
 // Fixed candidate cloud for the instrument. SDK scenes specify births per second.
 static mut CLOUD: bool = false;
@@ -76,7 +107,7 @@ static mut PITCH_STEP: f32 = 1.0; // multiplicador de velocidad de lectura (tran
 // granularizar. No es un bypass de Web Audio: desemboca en exactamente el
 // mismo material, filtro y espacio de rayos que el modo Drone.
 static mut DIRECT_ON: u32 = 0;
-static mut DIRECT_POS: f32 = 0.0;
+static mut DIRECT_POS: f64 = 0.0;
 static mut DIRECT_TONE: f32 = 0.0;
 static mut DIRECT_PHASE: f32 = 0.0;
 
@@ -155,7 +186,9 @@ static mut MOD_ENV: f32 = 0.0;
 
 // Cadena espacial ligera después del filtro: delay estéreo + chorus. El
 // buffer se comparte entre ambos taps y no asigna memoria en audio real-time.
-const DELAY_CAP: usize = 96_000; // 2 s a 48 kHz (se recorta según OUTPUT_SR)
+// One spare slot beyond the longest tap at the maximum supported rate.
+const MAX_OUTPUT_SR: usize = 384_000;
+const DELAY_CAP: usize = MAX_OUTPUT_SR * 18 / 10 + 1;
 static mut DELAY_L: [f32; DELAY_CAP] = [0.0; DELAY_CAP];
 static mut DELAY_R: [f32; DELAY_CAP] = [0.0; DELAY_CAP];
 static mut DELAY_W: usize = 0;
@@ -277,7 +310,7 @@ struct Voice {
     id: u32,
     mix_gain: f32,
     mix_target: f32,
-    pos: f32,
+    pos: f64, // Keep the fractional cursor through the cubic interpolation.
     age: f32,
     inv_dur: f32,
     gain: f32,
@@ -553,6 +586,8 @@ pub extern "C" fn set_sample(len: usize, sr: f32) {
     unsafe {
         DIRECT_ON = 0; DIRECT_POS = 0.0; DIRECT_TONE = 0.0; DIRECT_PHASE = 0.0;
         GRAIN_RATE = 0.0;
+        MASTER_STARTED = false;
+        set_master(MASTER_TARGET);
         MOD_ENV = 0.0; MOD_PHASE = 0.0;
         DELAY_L.fill(0.0); DELAY_R.fill(0.0); DELAY_W = 0;
         RAY_L.fill(0.0); RAY_R.fill(0.0); RAY_W = 0;
@@ -568,7 +603,7 @@ pub extern "C" fn set_sample(len: usize, sr: f32) {
 #[no_mangle]
 pub extern "C" fn set_output_sample_rate(sr: f32) {
     unsafe {
-        OUTPUT_SR = if sr.is_finite() && sr >= 8000.0 { sr.min(384000.0) } else { 44100.0 };
+        OUTPUT_SR = if sr.is_finite() && sr >= 8000.0 { sr.min(MAX_OUTPUT_SR as f32) } else { 44100.0 };
     }
     update_coeffs();
 }
@@ -585,9 +620,11 @@ fn build_energy() {
             }
             return;
         }
+        // The last bin boundary can exceed u32::MAX before division on wasm32.
+        let len = SAMPLE_LEN as u64;
+        let mut start = 0;
         for b in 0..EBINS {
-            let start = b * SAMPLE_LEN / EBINS;
-            let end = ((b + 1) * SAMPLE_LEN / EBINS).min(SAMPLE_LEN);
+            let end = ((b + 1) as u64 * len / EBINS as u64) as usize;
             let mut s = 0.0f32;
             let mut cnt = 0u32;
             let mut i = start;
@@ -599,6 +636,7 @@ fn build_energy() {
             }
             let e = if cnt > 0 { sqrtf(s / (cnt as f32)) } else { 0.0 };
             ENERGY[b] = e;
+            start = end;
             if e > EMAX {
                 EMAX = e;
             }
@@ -717,7 +755,7 @@ pub extern "C" fn set_params(focus: f32, aperture: f32, grain_ms: f32, grain_rat
         GRAIN_RATE = if grain_rate.is_finite() { clampf(grain_rate, 0.0, 100_000.0) } else { 0.0 };
         if GRAIN_RATE == 0.0 { SPAWN_ACC = 0.0; }
         GAIN = if gain.is_finite() { clampf(gain, 0.0, 8.0) } else { 0.0 };
-        MASTER = if master.is_finite() { clampf(master, 0.0, 8.0) } else { 0.0 };
+        set_master(if master.is_finite() { clampf(master, 0.0, 8.0) } else { 0.0 });
     }
 }
 
@@ -1391,8 +1429,10 @@ pub extern "C" fn set_direct(on: u32, offset_sec: f32) {
     unsafe {
         DIRECT_ON = if on == 0 { 0 } else { 1 };
         if DIRECT_ON == 1 {
-            let maxp = SAMPLE_LEN.saturating_sub(2) as f32;
-            DIRECT_POS = if offset_sec.is_finite() { clampf(offset_sec * SOURCE_SR, 0.0, maxp) } else { 0.0 };
+            let maxp = SAMPLE_LEN.saturating_sub(2) as f64;
+            DIRECT_POS = if offset_sec.is_finite() {
+                (offset_sec as f64 * SOURCE_SR as f64).clamp(0.0, maxp)
+            } else { 0.0 };
             DIRECT_TONE = 0.0;
             DIRECT_PHASE = 0.0;
             reset_runtime_state();
@@ -1495,7 +1535,7 @@ fn ray_reflections(l: f32, r: f32) -> (f32, f32) {
 #[inline]
 fn spatial_effects(l: f32, r: f32) -> (f32, f32) {
     unsafe {
-        let cap = ((OUTPUT_SR * 1.9) as usize).min(DELAY_CAP - 1).max(1);
+        let cap = DELAY_CAP;
         let delay_on = DELAY_WET > 0.0;
         let chorus_on = CHORUS_WET > 0.0;
         let flanger_on = FLANGER_WET > 0.0;
@@ -1510,7 +1550,7 @@ fn spatial_effects(l: f32, r: f32) -> (f32, f32) {
             return (l, r);
         }
 
-        let delay = ((DELAY_TIME * OUTPUT_SR) as usize).min(cap - 1);
+        let delay = ((DELAY_TIME * OUTPUT_SR + 0.5) as usize).min(cap - 1);
         let read = (DELAY_W + cap - delay) % cap;
         let dl = DELAY_L[read];
         let dr = DELAY_R[read];
@@ -1665,7 +1705,7 @@ fn select_top36() {
         let span = (SAMPLE_LEN.saturating_sub(1) as f32).max(1.0);
         for k in 0..NACTIVE {
             let i = ACTIVE[k] as usize;
-            let b = (((VOICES[i].pos / span) * GRID_BINS as f32) as usize).min(GRID_BINS - 1);
+            let b = (((VOICES[i].pos as f32 / span) * GRID_BINS as f32) as usize).min(GRID_BINS - 1);
             RAY_BIN[k] = b as u8;
             GRID_COUNT[b + 1] += 1;
         }
@@ -1677,7 +1717,7 @@ fn select_top36() {
             let b = RAY_BIN[k] as usize;
             let local = GRID_COUNT[b + 1] as f32
                 + 0.5 * (GRID_COUNT[b] + GRID_COUNT[b + 2]) as f32;
-            let energy = live_rms(v.pos);
+            let energy = live_rms(v.pos as f32);
             let envelope = core_win_at(&WINDOW, ph);
             // La inercia introduce histeresis barata: conservar un candidato
             // debe superar a uno nuevo por menos margen, sin crear mas voces.
@@ -1772,7 +1812,7 @@ fn select_top36() {
 }
 
 // Coloca un grano (usado por granos nuevos y rebotes). Decide octava, transposición y paneo.
-fn place(pos: f32, band: u8, depth: u32) {
+fn place(pos: f64, band: u8, depth: u32) {
     unsafe {
         let dur_samp = GRAIN_DUR * OUTPUT_SR;
         if dur_samp < 1.0 {
@@ -1792,9 +1832,9 @@ fn place(pos: f32, band: u8, depth: u32) {
         let pan = (rng01() * 2.0 - 1.0) * WIDTH; // paneo aleatorio según el ancho
         let panl = sqrtf((1.0 - pan) * 0.5); // equal-power
         let panr = sqrtf((1.0 + pan) * 0.5);
-        let maxp = SAMPLE_LEN.saturating_sub(2) as f32;
-        let readable_span = if step.is_finite() { (dur_samp - 1.0).max(0.0) * step.max(0.0) } else { maxp };
-        let start = clampf(pos, 0.0, (maxp - readable_span).max(0.0));
+        let maxp = SAMPLE_LEN.saturating_sub(2) as f64;
+        let readable_span = (dur_samp - 1.0).max(0.0) as f64 * step.max(0.0) as f64;
+        let start = pos.clamp(0.0, (maxp - readable_span).max(0.0));
         let slot = alloc_voice();
         if slot == MAX_VOICES { return; }
         VOICES[slot] = Voice {
@@ -1815,7 +1855,7 @@ fn place(pos: f32, band: u8, depth: u32) {
             panr,
         };
         NEXT_RAY_ID = NEXT_RAY_ID.wrapping_add(1).max(1);
-        log_push(start / SOURCE_SR, band, ratio);
+        log_push((start / SOURCE_SR as f64) as f32, band, ratio);
         SPAWN_COUNT = SPAWN_COUNT.wrapping_add(1);
     }
 }
@@ -1871,8 +1911,7 @@ fn spawn() {
                 tries += 1;
             }
         }
-        let maxp = (SAMPLE_LEN - 2) as f32;
-        let pos = clampf(off_sec * SOURCE_SR, 0.0, maxp);
+        let pos = off_sec as f64 * SOURCE_SR as f64;
         place(pos, band, BOUNCES);
     }
 }
@@ -1905,7 +1944,7 @@ fn fill_ray_population(frames: usize) {
                 let dur_samples = 1.0 / VOICES[i].inv_dur.max(0.000_001);
                 let phase = (born as f32 + 0.5) / RAY_POPULATION as f32;
                 VOICES[i].age = phase * dur_samples;
-                VOICES[i].pos += VOICES[i].step * VOICES[i].age;
+                VOICES[i].pos += VOICES[i].step as f64 * VOICES[i].age as f64;
                 born += 1;
             }
         }
@@ -1919,11 +1958,8 @@ pub extern "C" fn process(frames: usize) {
         if n == 0 {
             return;
         }
-        let maxp = if SAMPLE_LEN >= 2 {
-            (SAMPLE_LEN - 2) as f32
-        } else {
-            0.0
-        };
+        let maxp = SAMPLE_LEN.saturating_sub(2) as f64;
+        MASTER_STARTED = true;
         // La constelación de focos avanza una vez por bloque (deriva lenta).
         update_foci(n as f32 / OUTPUT_SR);
         fill_ray_population(n);
@@ -1935,6 +1971,7 @@ pub extern "C" fn process(frames: usize) {
         }
         let fade_step = 1.0 / (CROSSFADE_S * OUTPUT_SR).max(1.0);
         for f in 0..n {
+            let master = next_master();
             MOD_PHASE += MOD_RATE / OUTPUT_SR;
             if MOD_PHASE >= 1.0 { MOD_PHASE -= 1.0; }
             if DIRECT_ON == 1 {
@@ -1943,7 +1980,7 @@ pub extern "C" fn process(frames: usize) {
                 let raw = if SAMPLE_LEN >= 2 { core_sample_at(&SAMPLE[..SAMPLE_LEN], DIRECT_POS) } else { 0.0 };
                 let motion_gain = if MOD_TARGET == 0 { (1.0 + modulation_value() * 0.55).max(0.0) } else { 1.0 };
                 let src = direct_material(raw) * motion_gain;
-                let (fl, fr) = FILTER.process(src * MASTER, src * MASTER);
+                let (fl, fr) = FILTER.process(src * master, src * master);
                 let (rl0, rr0) = ray_reflections(fl, fr);
                 let (dl, dr) = spatial_effects(rl0, rr0);
                 let (pl, pr) = phaser(dl, dr);
@@ -1955,10 +1992,10 @@ pub extern "C" fn process(frames: usize) {
                 OUTL[f] = soft(yl);
                 OUTR[f] = soft(yr);
                 let pitch_motion = if MOD_TARGET == 2 { 1.0 + modulation_value() * 0.35 } else { 1.0 };
-                DIRECT_POS += (SOURCE_SR / OUTPUT_SR) * PITCH_STEP * pitch_motion.max(0.05);
+                DIRECT_POS += (SOURCE_SR as f64 / OUTPUT_SR as f64) * PITCH_STEP as f64 * pitch_motion.max(0.05) as f64;
                 DIRECT_PHASE += 0.00037;
                 if DIRECT_PHASE >= 1.0 { DIRECT_PHASE -= 1.0; }
-                if SAMPLE_LEN >= 2 && DIRECT_POS > maxp { DIRECT_POS -= (SAMPLE_LEN - 2) as f32; }
+                if maxp > 0.0 && DIRECT_POS > maxp { DIRECT_POS %= maxp; }
                 continue;
             }
             let mod_density = if MOD_TARGET == 0 { 1.0 + modulation_value() } else { 1.0 };
@@ -1979,12 +2016,12 @@ pub extern "C" fn process(frames: usize) {
                     let s = material_sample(i, band_filter(i, raw)) * core_win_at(&WINDOW, ph) * VOICES[i].gain * VOICES[i].mix_gain * TOP_MIX_COMP;
                     accl += s * VOICES[i].panl;
                     accr += s * VOICES[i].panr;
-                    VOICES[i].pos += VOICES[i].step;
+                    VOICES[i].pos += VOICES[i].step as f64;
                     VOICES[i].age += mod_density.max(0.05);
                 }
                 k += 1;
             }
-            let (fl, fr) = FILTER.process(accl * MASTER, accr * MASTER);
+            let (fl, fr) = FILTER.process(accl * master, accr * master);
             let (rl0, rr0) = ray_reflections(fl, fr);
             let (dl, dr) = spatial_effects(rl0, rr0);
             let (pl, pr) = phaser(dl, dr);
@@ -2005,7 +2042,7 @@ pub extern "C" fn process(frames: usize) {
             while k < NACTIVE {
                 let i = ACTIVE[k] as usize;
                 if VOICES[i].mix_gain <= 0.0 && VOICES[i].mix_target <= 0.0 {
-                    VOICES[i].pos += VOICES[i].step * n as f32;
+                    VOICES[i].pos += VOICES[i].step as f64 * n as f64;
                     VOICES[i].age += density_step * n as f32;
                 }
                 if VOICES[i].age * VOICES[i].inv_dur >= 1.0 {
@@ -2022,8 +2059,7 @@ pub extern "C" fn process(frames: usize) {
                     NFREE += 1;
                     if dep > 0 && rng01() < REFL {
                         let jitter = (rng01() - 0.5) * 0.1 * SOURCE_SR;
-                        let cpos = clampf(endpos + jitter, 0.0, maxp);
-                        place(cpos, bnd, dep - 1);
+                        place(endpos + jitter as f64, bnd, dep - 1);
                     }
                     continue;
                 }
